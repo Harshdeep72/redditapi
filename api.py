@@ -2112,4 +2112,39 @@ async def update_cookie(request: Request):
         return Response(content=json.dumps({"error": str(e)}), status_code=500, media_type="application/json")
 
 
+@app.api_route("/api/discord-proxy/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+async def discord_rest_proxy(path: str, request: Request):
+    """Fast Discord REST relay to bypass Render shared-IP Cloudflare 429s."""
+    import aiohttp
+    auth = request.headers.get("authorization", "")
+    if not auth and "/interactions/" not in path and "/webhooks/" not in path:
+        return Response(content=json.dumps({"error": "Unauthorized"}), status_code=401, media_type="application/json")
+
+    target_url = f"https://discord.com/api/{path}"
+    if request.url.query:
+        target_url += f"?{request.url.query}"
+
+    fwd_headers = {
+        k: v for k, v in request.headers.items()
+        if k.lower() not in ("host", "content-length", "connection", "accept-encoding", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-vercel-id", "x-vercel-deployment-url", "x-vercel-forwarded-for", "x-real-ip")
+    }
+    body = await request.body()
+
+    async with aiohttp.ClientSession() as session:
+        async with session.request(
+            method=request.method,
+            url=target_url,
+            headers=fwd_headers,
+            data=body if body else None,
+            timeout=aiohttp.ClientTimeout(total=20),
+        ) as resp:
+            resp_body = await resp.read()
+            resp_headers = {
+                k: v for k, v in resp.headers.items()
+                if k.lower() in ("content-type", "retry-after", "x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset", "x-ratelimit-reset-after", "x-ratelimit-bucket", "x-ratelimit-global", "x-ratelimit-scope")
+            }
+            return Response(content=resp_body, status_code=resp.status, headers=resp_headers)
+
+
+
 
