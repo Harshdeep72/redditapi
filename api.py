@@ -431,7 +431,7 @@ async def stealth_fetch(url: str, method: str = "GET", allow_redirects: bool = T
       - Direct fallback is only used as a last resort, also cycling through browser signatures.
     """
     async with _PRIORITY_SEMAPHORE:
-        MAX_RETRIES = 3
+        MAX_RETRIES = 5 if IS_SINGLE_ROTATING_GATEWAY else 3
         PROXY_TIMEOUT = 25.0
         last_err = None
         all_timed_out = True
@@ -461,7 +461,10 @@ async def stealth_fetch(url: str, method: str = "GET", allow_redirects: bool = T
                     "Referer": "https://www.reddit.com/",
                 }
 
-                headers["Cookie"] = format_reddit_cookie()
+                # Try without stale session cookie on odd attempts so an expired
+                # cookie.txt doesn't cause 403s on clean rotating proxy IPs.
+                if attempt % 2 == 0:
+                    headers["Cookie"] = format_reddit_cookie()
 
                 if impersonate_target == "chrome131":
                     headers.update({
