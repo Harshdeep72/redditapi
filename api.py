@@ -1656,9 +1656,9 @@ async def check_user_endpoint(username: str):
             status = "suspended" if is_suspended else "active"
             
             # Check if linked in database
-            import bot.db as db
             linked = None
             try:
+                import bot.db as db
                 linked = await db.get_user_by_reddit(username)
             except Exception as dbe:
                 print(f"[DB ERROR] Failed to fetch linked user: {dbe}")
