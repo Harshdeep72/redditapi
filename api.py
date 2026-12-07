@@ -1597,14 +1597,23 @@ async def check_user_endpoint(username: str):
         if cached_user:
             return Response(content=json.dumps(cached_user), status_code=200, media_type="application/json")
 
-        fetch_url = f"https://old.reddit.com/user/{username}/about.json?raw_json=1"
+        fetch_url = f"https://www.reddit.com/user/{username}/about.json?raw_json=1"
         resp = None
         try:
             resp = await stealth_fetch(fetch_url)
         except Exception as e:
-            print(f"[CHECK USER] JSON fetch failed ({e}) — falling back to web profile check")
-            
-        # If JSON failed or was blocked with 403 / 429, fall back to web profile check
+            print(f"[CHECK USER] www JSON fetch failed ({e}) — trying old.reddit.com")
+
+        if resp is None or resp.status_code in (403, 429):
+            try:
+                old_resp = await stealth_fetch(f"https://old.reddit.com/user/{username}/about.json?raw_json=1")
+                if old_resp is not None and old_resp.status_code not in (403, 429):
+                    resp = old_resp
+            except Exception as e:
+                print(f"[CHECK USER] old JSON fetch failed ({e})")
+
+        # If JSON failed or was blocked with 403 / 429, only detect explicit deleted/suspended pages
+        # (never fabricate karma/age from a challenge/block HTML page)
         if resp is None or resp.status_code in (403, 429):
             try:
                 p_url = f"https://www.reddit.com/user/{username}/"
@@ -1612,38 +1621,32 @@ async def check_user_endpoint(username: str):
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                     "Referer": "https://www.reddit.com/",
-                    "Cookie": format_reddit_cookie()
                 }
+                proxy = get_healthy_proxy() if _PROXY_ENABLED else None
+                proxies_cfg = {"http": proxy, "https": proxy} if proxy else None
                 async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
-                    p_resp = await session.get(p_url, headers=p_headers, timeout=10)
+                    p_resp = await session.get(p_url, headers=p_headers, proxies=proxies_cfg, timeout=10)
                 
                 if p_resp.status_code == 200:
                     p_text = p_resp.text.lower()
-                    if "nobody on reddit goes by that name" in p_text or "page not found" in p_text:
-                        p_status = "deleted"
-                    elif "account has been suspended" in p_text or "user has been suspended" in p_text:
-                        p_status = "suspended"
-                    else:
-                        p_status = "active"
-                    
-                    p_res = {
-                        "success": True,
-                        "data": {
-                            "username": username,
-                            "status": p_status,
-                            "total_karma": 100,
-                            "account_age_days": 180,
-                            "verified": False,
-                            "discord_id": None
+                    if "nobody on reddit goes by that name" in p_text:
+                        p_res = {
+                            "success": False,
+                            "message": "User not found",
+                            "data": {"username": username, "status": "deleted"},
                         }
-                    }
-                    set_in_cache(AUTHOR_CACHE, username.lower(), p_res, ttl=600)
-                    print(f"[CHECK USER WEB] {username} -> {p_status} (SUCCESS)")
-                    return Response(content=json.dumps(p_res), status_code=200, media_type="application/json")
+                        return Response(content=json.dumps(p_res), status_code=404, media_type="application/json")
+                    if "account has been suspended" in p_text or "user has been suspended" in p_text:
+                        p_res = {
+                            "success": False,
+                            "message": "User suspended",
+                            "data": {"username": username, "status": "suspended"},
+                        }
+                        return Response(content=json.dumps(p_res), status_code=404, media_type="application/json")
             except Exception as pe:
                 print(f"[CHECK USER WEB ERROR] {pe}")
 
-        if resp is None:
+        if resp is None or resp.status_code in (403, 429):
             return Response(content=json.dumps({"success": False, "message": "Reddit API unreachable"}), status_code=403, media_type="application/json")
             
         if resp.status_code == 200:
