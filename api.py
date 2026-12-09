@@ -1678,6 +1678,8 @@ async def check_user_endpoint(username: str):
                     "username": user_data.get("name", username),
                     "status": status,
                     "total_karma": user_data.get("total_karma", 0),
+                    "link_karma": user_data.get("link_karma", 0),
+                    "comment_karma": user_data.get("comment_karma", 0),
                     "account_age_days": account_age_days,
                     "verified": bool(linked),
                     "discord_id": linked["discord_id"] if linked else None
@@ -2113,6 +2115,37 @@ async def update_cookie(request: Request):
         return Response(content=json.dumps({"success": True, "message": "Cookie updated successfully", "length": len(new_cookie)}), status_code=200, media_type="application/json")
     except Exception as e:
         return Response(content=json.dumps({"error": str(e)}), status_code=500, media_type="application/json")
+
+
+class BatchKarmaRequest(BaseModel):
+    usernames: List[str]
+
+
+@app.post("/api/external/batch/karma")
+async def batch_karma_endpoint(payload: BatchKarmaRequest):
+    """Fetch karma, age, and status for up to 30 Reddit accounts concurrently."""
+    raw_list = [u.strip() for u in (payload.usernames or []) if u and u.strip()]
+    if not raw_list:
+        return Response(content=json.dumps({"success": False, "message": "usernames list is required"}), status_code=400, media_type="application/json")
+
+    unique_inputs = list(dict.fromkeys(raw_list))[:30]
+    sem = asyncio.Semaphore(5)
+
+    async def _one(raw_name: str):
+        async with sem:
+            try:
+                res = await check_user_endpoint(raw_name)
+                body = json.loads(res.body.decode("utf-8"))
+                return raw_name, body
+            except Exception as exc:
+                return raw_name, {"success": False, "message": str(exc), "data": None}
+
+    pairs = await asyncio.gather(*(_one(u) for u in unique_inputs))
+    return Response(
+        content=json.dumps({"success": True, "count": len(pairs), "results": dict(pairs)}),
+        status_code=200,
+        media_type="application/json",
+    )
 
 
 @app.api_route("/api/discord-proxy/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
