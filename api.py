@@ -2278,9 +2278,12 @@ async def set_proxies_endpoint(payload: SetProxiesRequest, request: Request):
     # The operator just replaced the pool: whatever the old one was refused for
     # no longer describes the service. Drop the latched reason so /health and
     # the sheet sync do not report a fixed problem.
-    global _PROXY_PROVIDER_ERROR, _TUNNEL_REFUSAL_HITS
+    global _PROXY_PROVIDER_ERROR, _TUNNEL_REFUSAL_HITS, _PROXY_CIRCUIT_OPEN_UNTIL
     _PROXY_PROVIDER_ERROR = {}
     _TUNNEL_REFUSAL_HITS = 0
+    # A fresh pool must be tried immediately, not after the 10 min cooldown the
+    # dead pool earned. Otherwise a topped-up plan looks broken for 10 minutes.
+    _PROXY_CIRCUIT_OPEN_UNTIL = 0.0
     IS_SINGLE_ROTATING_GATEWAY = len(PROXIES) == 1
     print(f"[PROXY] Pool replaced at runtime: {len(PROXIES)} proxies, enabled={_PROXY_ENABLED}")
     return Response(
