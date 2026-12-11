@@ -3357,7 +3357,12 @@ async def batch_karma_endpoint(payload: BatchKarmaRequest, request: Request):
             # Anonymous sessions are the reason a batch crawls: Reddit gives a
             # logged-in session far more requests. Surfaced per batch so the
             # sync can say "renew the cookie" instead of "Reddit unreachable".
-            "session_authenticated": bool(session_state.get("authenticated")),
+            # A batch authenticates through the pool, not through the one
+            # legacy cookie: 1 600 live sessions are exactly why it no longer
+            # crawls, so the pool decides the answer.
+            "session_authenticated": bool(session_state.get("authenticated"))
+            or COOKIE_POOL.stats()["pool_live"] > 0,
+            "legacy_session_authenticated": bool(session_state.get("authenticated")),
             "session_detail": session_state.get("detail"),
         }),
         status_code=200,
