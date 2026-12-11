@@ -2022,9 +2022,11 @@ async def fetch_karma_from_pool(username: str) -> Optional[Dict[str, Any]]:
             COOKIE_POOL.reward(entry)
             return result
         if code == 404:
-            # The session is fine; the account is not. Nothing to bench.
+            # The session is fine; the account is not. about.json cannot tell a
+            # ban from a deleted name — both are 404 — so the cookie is rewarded
+            # and the caller falls through to the HTML page, which can.
             COOKIE_POOL.reward(entry)
-            return {"http": 404, "status": "deleted"}
+            return None
         COOKIE_POOL.penalise(entry, str(code))
         print(f"[POOL] benched {entry['user']} after HTTP {code} for {username}")
     return None
