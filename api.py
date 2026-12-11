@@ -308,6 +308,21 @@ def load_proxies():
 
     _is_di = lambda s: "dataimpulse" in s.lower()
 
+    # Source 0: PROXIES env — newline/comma separated. Lets the outpost API
+    # push the proxy pool it keeps in its database (dashboard → Settings →
+    # Proxies) into this service at boot, so operators configure proxies once.
+    injected = os.environ.get("PROXIES", "").strip()
+    if injected:
+        for part in re.split(r"[\n,]+", injected):
+            part = part.strip()
+            if not part or part.startswith("#"):
+                continue
+            if _is_di(part):
+                _expand_dataimpulse(part, lines)
+            else:
+                lines.append(part)
+        print(f"[PROXY] {len(lines)} proxies injected via PROXIES env.")
+
     # Source 1: local proxies.txt
     if os.path.exists(PROXY_FILE):
         with open(PROXY_FILE, "r", encoding="utf-8") as f:
@@ -2099,6 +2114,57 @@ async def probe_proxies() -> Dict[str, Any]:
     PROXY_PROBE_CACHE.update({"at": time.time(), "results": results, "reachable": reachable})
     print(f"[PROBE] {reachable}/{len(results)} proxies can reach {PROXY_PROBE_URL}")
     return PROXY_PROBE_CACHE
+
+
+class SetProxiesRequest(BaseModel):
+    proxies: List[str] = []
+    enabled: Optional[bool] = None
+
+
+@app.post("/api/external/admin/set-proxies")
+async def set_proxies_endpoint(payload: SetProxiesRequest, request: Request):
+    """Replace the in-memory proxy pool from the caller (the outpost API keeps
+    the operator-facing pool in Postgres and pushes it here before a karma
+    run). No restart, no redeploy, no second place to edit proxy settings."""
+    if not _key_ok(request):
+        return _unauthorized()
+    global PROXIES, _PROXY_ENABLED, IS_SINGLE_ROTATING_GATEWAY, PROXY_INDEX
+
+    cleaned: List[str] = []
+    for raw in payload.proxies:
+        line = (raw or "").strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^([a-z0-9]+)://(.+)$", line, re.I)
+        if m:
+            scheme = m.group(1).lower()
+            cleaned.append(line if scheme in ("http", "https", "socks4", "socks4a", "socks5", "socks5h") else f"http://{m.group(2)}")
+        else:
+            parts = line.split(":")
+            if len(parts) == 4:
+                host, port, user, pw = parts
+                cleaned.append(f"http://{user}:{pw}@{host}:{port}")
+            else:
+                cleaned.append(f"http://{line}")
+
+    if payload.enabled is not None:
+        _PROXY_ENABLED = bool(payload.enabled)
+
+    PROXIES = cleaned if _PROXY_ENABLED else []
+    PROXY_FAILURES.clear()
+    PROXY_INDEX = 0
+    IS_SINGLE_ROTATING_GATEWAY = len(PROXIES) == 1
+    print(f"[PROXY] Pool replaced at runtime: {len(PROXIES)} proxies, enabled={_PROXY_ENABLED}")
+    return Response(
+        content=json.dumps({
+            "success": True,
+            "proxy_total": len(PROXIES),
+            "proxy_enabled": _PROXY_ENABLED,
+            "single_rotating_gateway": IS_SINGLE_ROTATING_GATEWAY,
+        }),
+        status_code=200,
+        media_type="application/json",
+    )
 
 
 @app.post("/api/external/admin/probe-proxies")
