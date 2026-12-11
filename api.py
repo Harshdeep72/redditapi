@@ -2096,6 +2096,28 @@ async def check_user_endpoint(username: str):
                     )
                     return Response(content=json.dumps(payload), status_code=200, media_type="application/json")
 
+                # The page loaded but carried no karma block: a private, empty
+                # or new account whose numbers are not on the page. Do not fall
+                # through to about.json — that endpoint is 403 to us and the
+                # stealth chain behind it fires a dozen un-paced requests,
+                # which is exactly what trips Reddit's rate limit.
+                payload = {
+                    "success": False,
+                    "message": "Reddit API unreachable",
+                    "data": {"username": username, "status": "unknown"},
+                }
+                return Response(content=json.dumps(payload), status_code=200, media_type="application/json")
+
+            # The profile page could not be read at all (throttled, network,
+            # unexpected markup). about.json is 403 to this egress, so the only
+            # honest answer is that this account is unknown right now.
+            payload = {
+                "success": False,
+                "message": "Reddit API unreachable",
+                "data": {"username": username, "status": "unknown"},
+            }
+            return Response(content=json.dumps(payload), status_code=200, media_type="application/json")
+
         fetch_url = f"https://www.reddit.com/user/{username}/about.json?raw_json=1"
         resp = None
         try:
