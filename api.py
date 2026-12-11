@@ -1939,6 +1939,15 @@ def parse_profile_html(html: str) -> Dict[str, Any]:
 
 
 async def _profile_page(url: str):
+    """One page load, paced, with a bounded retry on 429.
+
+    Reddit's throttle comes in two sizes: a short one that a pause of tens of
+    seconds clears, and a long one that only an idle session recovers from.
+    Latching a full cooldown on the first 429 turned the short kind into the
+    long kind for everybody else in the batch, so the retries come first and
+    the latch is the last resort.
+    """
+    global _REDDIT_429_UNTIL
     headers = dict(_PROFILE_HTML_HEADERS)
     headers["User-Agent"] = _PROFILE_UA
     if get_raw_reddit_cookie():
@@ -1947,16 +1956,28 @@ async def _profile_page(url: str):
     proxy = get_healthy_proxy() if (_PROXY_ENABLED and not _is_circuit_open()) else None
     proxies_cfg = {"http": proxy, "https": proxy} if proxy else None
     timeout = float(os.environ.get("PROFILE_HTML_TIMEOUT", "20"))
+    backoff = float(os.environ.get("PROFILE_429_BACKOFF_SECS", "25"))
+    retries = int(os.environ.get("PROFILE_429_RETRIES", "2"))
 
-    await _pace_profile()
-    async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
-        resp = await session.get(
-            url, headers=headers, proxies=proxies_cfg, timeout=timeout, allow_redirects=True,
-        )
-    if resp.status_code == 429:
-        global _REDDIT_429_UNTIL
-        _REDDIT_429_UNTIL = time.time() + _PROFILE_429_COOLDOWN
-        print(f"[PROFILE] Reddit rate-limited the session — pausing profile loads for {_PROFILE_429_COOLDOWN}s")
+    resp = None
+    for attempt in range(retries + 1):
+        await _pace_profile()
+        async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
+            resp = await session.get(
+                url, headers=headers, proxies=proxies_cfg, timeout=timeout, allow_redirects=True,
+            )
+        if resp.status_code != 429:
+            return resp
+        if attempt < retries:
+            pause = backoff * (attempt + 1) + random.uniform(0, 5)
+            print(f"[PROFILE] 429 from Reddit — waiting {pause:.0f}s and retrying ({attempt + 1}/{retries})")
+            await asyncio.sleep(pause)
+
+    _REDDIT_429_UNTIL = time.time() + _PROFILE_429_COOLDOWN
+    print(
+        f"[PROFILE] Reddit rate-limited the session after {retries + 1} attempts — "
+        f"pausing profile loads for {_PROFILE_429_COOLDOWN}s"
+    )
     return resp
 
 
