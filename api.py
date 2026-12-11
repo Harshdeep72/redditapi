@@ -2004,6 +2004,50 @@ async def fetch_about_json(username: str, cookie: str) -> Dict[str, Any]:
     }
 
 
+async def classify_missing_account(username: str) -> Optional[Dict[str, Any]]:
+    """A 404 needs one page load to name the reason.
+
+    about.json cannot tell a ban from a name that never existed, and the two
+    belong in different columns of the sheet. The www page states it in the
+    markup: "This account has been banned" or "nobody on Reddit goes by that
+    name". One request, not the three the general page path would spend.
+    """
+    for _ in range(2):
+        entry = COOKIE_POOL.pick()
+        if entry is None:
+            return None
+        headers = dict(_PROFILE_HTML_HEADERS)
+        headers["User-Agent"] = _PROFILE_UA
+        headers["Cookie"] = entry["cookie"]
+        try:
+            await COOKIE_POOL.pace()
+            async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
+                resp = await session.get(
+                    _PROFILE_HTML_URL.format(username),
+                    headers=headers,
+                    timeout=float(os.environ.get("PROFILE_HTML_TIMEOUT", "20")),
+                    allow_redirects=True,
+                )
+        except Exception as e:
+            print(f"[POOL] classify {username} failed: {type(e).__name__}: {e}")
+            COOKIE_POOL.penalise(entry, "error")
+            continue
+
+        if resp.status_code in (401, 403, 429):
+            COOKIE_POOL.penalise(entry, str(resp.status_code))
+            continue
+        COOKIE_POOL.reward(entry)
+        state = _state_from_html(resp.text or "")
+        if state == "suspended":
+            state = "banned"
+        if state:
+            return {"status": state}
+        # A page that loaded and says nothing about a ban: the account still
+        # exists, it just had no karma block to parse.
+        return {"status": "unknown"}
+    return None
+
+
 async def fetch_karma_from_pool(username: str) -> Optional[Dict[str, Any]]:
     """Try up to three pooled sessions. A refused cookie is benched, not fatal."""
     for _ in range(3):
@@ -2023,10 +2067,10 @@ async def fetch_karma_from_pool(username: str) -> Optional[Dict[str, Any]]:
             return result
         if code == 404:
             # The session is fine; the account is not. about.json cannot tell a
-            # ban from a deleted name — both are 404 — so the cookie is rewarded
-            # and the caller falls through to the HTML page, which can.
+            # ban from a deleted name — both are 404 — so say "missing" and let
+            # the caller settle it with one page load instead of three.
             COOKIE_POOL.reward(entry)
-            return None
+            return {"http": 404, "status": "missing"}
         COOKIE_POOL.penalise(entry, str(code))
         print(f"[POOL] benched {entry['user']} after HTTP {code} for {username}")
     return None
@@ -2384,6 +2428,23 @@ async def check_user_endpoint(username: str):
             pooled = await fetch_karma_from_pool(username)
             if pooled:
                 pooled_status = pooled.get("status")
+                if pooled_status == "missing":
+                    settled = await classify_missing_account(username)
+                    settled_status = (settled or {}).get("status")
+                    if settled_status in ("banned", "deleted"):
+                        payload = {
+                            "success": False,
+                            "message": "User banned" if settled_status == "banned" else "User not found",
+                            "data": {"username": username, "status": settled_status},
+                        }
+                        return Response(content=json.dumps(payload), status_code=404, media_type="application/json")
+                    # Could not name it: leave the row alone rather than guess.
+                    payload = {
+                        "success": False,
+                        "message": "Reddit API unreachable",
+                        "data": {"username": username, "status": "unknown"},
+                    }
+                    return Response(content=json.dumps(payload), status_code=200, media_type="application/json")
                 if pooled_status == "deleted":
                     payload = {
                         "success": False,
@@ -2921,7 +2982,10 @@ async def health():
             "proxy_enabled": _PROXY_ENABLED,
             "session_cookie_set": bool(get_raw_reddit_cookie()),
             **COOKIE_POOL.stats(),
-            "session_authenticated": bool(_SESSION_STATE.get("authenticated")),
+            # "authenticated" now means "we have a session that Reddit answers
+            # 200 to" — the pool counts, the legacy single cookie may not.
+            "session_authenticated": bool(_SESSION_STATE.get("authenticated")) or COOKIE_POOL.stats()["pool_live"] > 0,
+            "legacy_session_authenticated": bool(_SESSION_STATE.get("authenticated")),
             "session_reddit_user": _SESSION_STATE.get("reddit_user"),
             "session_detail": _SESSION_STATE.get("detail"),
             "proxy_list_url_set": bool(os.environ.get("PROXY_LIST_URL", "").strip()),
