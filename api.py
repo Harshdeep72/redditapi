@@ -1801,6 +1801,39 @@ async def check_post(url: str):
 #
 # Parsing markup is brittle by nature, so every field is optional and a miss is
 # reported as such — never as a zero.
+# Reddit rate-limits the session, not the IP: a burst of profile loads is fine
+# for ~200 requests and then everything is 429 for a while. Pace the page loads
+# with a global gap and latch the throttle so a batch can stop instead of
+# burning the next hour of requests on refusals.
+_PROFILE_GAP_S = max(0.0, float(os.environ.get("PROFILE_MIN_GAP_MS", "1500")) / 1000.0)
+_PROFILE_429_COOLDOWN = int(os.environ.get("PROFILE_429_COOLDOWN_SECS", "300"))
+_LAST_PROFILE_TS = 0.0
+_REDDIT_429_UNTIL = 0.0
+_PROFILE_PACE_LOCK: Optional[asyncio.Lock] = None
+
+
+def _profile_pace_lock() -> asyncio.Lock:
+    global _PROFILE_PACE_LOCK
+    if _PROFILE_PACE_LOCK is None:
+        _PROFILE_PACE_LOCK = asyncio.Lock()
+    return _PROFILE_PACE_LOCK
+
+
+def reddit_throttled() -> bool:
+    return time.time() < _REDDIT_429_UNTIL
+
+
+async def _pace_profile() -> None:
+    """Serialise the gap between profile loads across every worker."""
+    global _LAST_PROFILE_TS
+    async with _profile_pace_lock():
+        now = time.time()
+        wait = (_LAST_PROFILE_TS + _PROFILE_GAP_S) - now
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _LAST_PROFILE_TS = time.time()
+
+
 _PROFILE_HTML_URL = "https://www.reddit.com/user/{}/"
 _OLD_PROFILE_URL = "https://old.reddit.com/user/{}/"
 _PROFILE_HTML_HEADERS = {
@@ -1915,10 +1948,16 @@ async def _profile_page(url: str):
     proxies_cfg = {"http": proxy, "https": proxy} if proxy else None
     timeout = float(os.environ.get("PROFILE_HTML_TIMEOUT", "20"))
 
+    await _pace_profile()
     async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
-        return await session.get(
+        resp = await session.get(
             url, headers=headers, proxies=proxies_cfg, timeout=timeout, allow_redirects=True,
         )
+    if resp.status_code == 429:
+        global _REDDIT_429_UNTIL
+        _REDDIT_429_UNTIL = time.time() + _PROFILE_429_COOLDOWN
+        print(f"[PROFILE] Reddit rate-limited the session — pausing profile loads for {_PROFILE_429_COOLDOWN}s")
+    return resp
 
 
 async def fetch_profile_html(username: str) -> Optional[Dict[str, Any]]:
@@ -1930,6 +1969,9 @@ async def fetch_profile_html(username: str) -> Optional[Dict[str, Any]]:
     conclusive on its own (banned and deleted both 404), so the www page is
     consulted to tell "banned" from "deleted".
     """
+    if reddit_throttled():
+        return None
+
     try:
         old = await _profile_page(_OLD_PROFILE_URL.format(username))
     except Exception as e:
@@ -2413,6 +2455,8 @@ async def health():
             "proxy_circuit_resets_in_secs": circuit_resets_in,
             "proxy_consecutive_timeouts": _PROXY_CONSECUTIVE_TIMEOUTS,
         "proxy_provider_error": _provider_error_active(),
+        "profile_gap_ms": int(_PROFILE_GAP_S * 1000),
+        "reddit_throttled_until": _REDDIT_429_UNTIL or None,
             "reddit_reachable": last_probe["reachable"] > 0 if last_probe["at"] else None,
             "proxy_probe_at": int(last_probe["at"]) if last_probe["at"] else None,
             "proxy_probe": last_probe["results"],
@@ -2699,6 +2743,10 @@ async def batch_karma_endpoint(payload: BatchKarmaRequest, request: Request):
 
     async def _one(raw_name: str):
         async with sem:
+            if reddit_throttled():
+                # Do not spend the remaining budget on refusals: the caller
+                # keeps the rest for the next run.
+                return raw_name, {"success": False, "message": "Reddit API unreachable", "throttled": True}
             try:
                 res = await check_user_endpoint(raw_name)
                 body = json.loads(res.body.decode("utf-8"))
@@ -2725,6 +2773,7 @@ async def batch_karma_endpoint(payload: BatchKarmaRequest, request: Request):
             # Present only when the pool itself is broken — the caller should
             # surface "proxy plan out of bandwidth", not "Reddit unreachable".
             "provider_error": provider["reason"] if provider else None,
+            "throttled": reddit_throttled(),
         }),
         status_code=200,
         media_type="application/json",
