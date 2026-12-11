@@ -1,5 +1,6 @@
 import os
 import re
+import gzip
 import hmac
 import json
 import time
@@ -34,6 +35,13 @@ async def startup_event():
             print(f"[STARTUP] Proxy probe failed: {e}")
 
     asyncio.create_task(_deferred_probe())
+
+    # Load the verified cookie pool before any traffic: the pool is what makes
+    # about.json reachable, and an empty pool means falling back to one session.
+    try:
+        COOKIE_POOL.load()
+    except Exception as e:
+        print(f"[STARTUP] Cookie pool load failed: {e}")
 
     async def _session_check():
         await asyncio.sleep(8)
@@ -1797,6 +1805,232 @@ async def check_post(url: str):
 
 
 # ---------------------------------------------------------------------------
+# Cookie pool — one verified Reddit session per worker, rotated per request.
+#
+# A live session unlocks what an anonymous client cannot reach:
+#
+#   GET /user/<name>/about.json?raw_json=1  ->  200
+#     {"data": {"name": ..., "total_karma": 941469, "link_karma": 184836,
+#               "comment_karma": 756633, "created_utc": 1118030400.0,
+#               "is_suspended": false}}
+#
+# The same URL answers 403 to a scraped-and-expired session from a datacenter
+# IP. So the pool is not about reading accounts we own — it is about having a
+# session for every request, which is the only way 1 300 lookups do not all
+# share one rate-limit bucket. Each cookie is used round-robin, so a sweep of
+# the whole workbook touches each session about once.
+_POOL_PATH = os.environ.get("COOKIE_POOL_PATH", os.path.join(os.path.dirname(__file__), "cookies_pool.json.gz"))
+_POOL_GAP_S = max(0.0, float(os.environ.get("COOKIE_POOL_GAP_MS", "150")) / 1000.0)
+_POOL_COOLDOWN_S = int(os.environ.get("COOKIE_POOL_COOLDOWN_SECS", "900"))
+_POOL_MAX_STRIKES = int(os.environ.get("COOKIE_POOL_MAX_STRIKES", "3"))
+
+
+class CookiePool:
+    """Round-robin Reddit sessions with per-cookie health.
+
+    Every entry is a dict from the pool file plus mutable health: ``strikes``
+    counts refusals, ``cooldown_until`` holds the epoch it may be used again,
+    ``uses`` is how many lookups it has served. A cookie that strikes out is
+    skipped for good; a 429 only benches it.
+    """
+
+    def __init__(self) -> None:
+        self.entries: List[Dict[str, Any]] = []
+        self.cursor = 0
+        self.loaded_at = 0.0
+        self.source: Optional[str] = None
+        self._lock: Optional[asyncio.Lock] = None
+        self._pace: Optional[asyncio.Lock] = None
+        self._last_start = 0.0
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def load(self, path: Optional[str] = None) -> int:
+        path = path or _POOL_PATH
+        try:
+            opener = gzip.open if path.endswith(".gz") else open
+            with opener(path, "rb") as fh:
+                payload = json.loads(fh.read())
+        except FileNotFoundError:
+            self.source = path
+            self.entries = []
+            print(f"[POOL] no cookie pool at {path} — falling back to the configured session")
+            return 0
+        except Exception as e:
+            print(f"[POOL] could not read {path}: {type(e).__name__}: {e}")
+            return 0
+
+        now = time.time()
+        entries = []
+        for raw in payload.get("cookies") or []:
+            cookie = (raw.get("cookie") or "").strip()
+            user = (raw.get("user") or "").strip()
+            if not cookie or not user:
+                continue
+            expires = float(raw.get("expires_at") or 0)
+            if expires and expires < now:
+                continue
+            entry = dict(raw)
+            entry.update({"strikes": 0, "cooldown_until": 0.0, "uses": 0})
+            entries.append(entry)
+        self.entries = entries
+        self.cursor = 0
+        self.loaded_at = now
+        self.source = path
+        print(
+            f"[POOL] loaded {len(entries)} session cookies from {path} "
+            f"(built {int(payload.get('built_at') or 0)})"
+        )
+        return len(entries)
+
+    def replace(self, cookies: List[Dict[str, Any]]) -> int:
+        """Swap the pool at runtime (the dashboard/db remains the single source)."""
+        now = time.time()
+        entries = []
+        for raw in cookies:
+            cookie = (raw.get("cookie") or "").strip()
+            user = (raw.get("user") or "").strip()
+            if not cookie or not user:
+                continue
+            entry = dict(raw)
+            entry.update({"strikes": 0, "cooldown_until": 0.0, "uses": 0})
+            entries.append(entry)
+        self.entries = entries
+        self.cursor = 0
+        self.loaded_at = now
+        return len(entries)
+
+    # -- selection ---------------------------------------------------------
+
+    def _lock_handle(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    def pick(self) -> Optional[Dict[str, Any]]:
+        """Next usable cookie, or None when every session is benched."""
+        if not self.entries:
+            return None
+        now = time.time()
+        total = len(self.entries)
+        for _ in range(total):
+            entry = self.entries[self.cursor % total]
+            self.cursor = (self.cursor + 1) % total
+            if entry["cooldown_until"] > now:
+                continue
+            entry["uses"] += 1
+            return entry
+        return None
+
+    def penalise(self, entry: Dict[str, Any], reason: str) -> None:
+        """Bench a cookie on 429, retire it on repeated or hard refusals."""
+        entry["strikes"] = int(entry.get("strikes") or 0) + 1
+        hard = reason in ("403", "401", "session dead")
+        if entry["strikes"] >= _POOL_MAX_STRIKES or hard:
+            entry["cooldown_until"] = time.time() + 86400 * 30
+        else:
+            entry["cooldown_until"] = time.time() + _POOL_COOLDOWN_S
+
+    def reward(self, entry: Dict[str, Any]) -> None:
+        entry["strikes"] = 0
+        entry["cooldown_until"] = 0.0
+
+    async def pace(self) -> None:
+        """Keep request starts spread out: the cookies are separate buckets,
+        the egress IP is not."""
+        if self._pace is None:
+            self._pace = asyncio.Lock()
+        if _POOL_GAP_S <= 0:
+            return
+        async with self._pace:
+            wait = (self._last_start + _POOL_GAP_S) - time.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._last_start = time.time()
+
+    def stats(self) -> Dict[str, Any]:
+        now = time.time()
+        live = [e for e in self.entries if e["cooldown_until"] <= now]
+        return {
+            "pool_size": len(self.entries),
+            "pool_live": len(live),
+            "pool_benched": len(self.entries) - len(live),
+            "pool_loaded_at": int(self.loaded_at) or None,
+            "pool_source": self.source,
+        }
+
+
+COOKIE_POOL = CookiePool()
+
+
+async def fetch_about_json(username: str, cookie: str) -> Dict[str, Any]:
+    """The cheapest real-time record there is: one JSON, one session.
+
+    Returns ``{"http": status}`` when the session or the account refused, and
+    the parsed record otherwise. Distinguishing the two is what lets the caller
+    bench a bad cookie instead of writing "banned" over a live account.
+    """
+    url = f"https://www.reddit.com/user/{username}/about.json?raw_json=1"
+    headers = {
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "User-Agent": _PROFILE_UA,
+        "Referer": "https://www.reddit.com/",
+        "Cookie": cookie,
+    }
+    timeout = float(os.environ.get("ABOUT_JSON_TIMEOUT", "15"))
+    await COOKIE_POOL.pace()
+    async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
+        resp = await session.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+    if resp.status_code != 200:
+        return {"http": resp.status_code}
+    try:
+        payload = resp.json() or {}
+    except Exception:
+        return {"http": 200, "error": "not json"}
+    data = payload.get("data") or {}
+    if not data.get("name"):
+        return {"http": 200, "error": "empty data"}
+    return {
+        "http": 200,
+        "username": data.get("name"),
+        "status": "suspended" if data.get("is_suspended") else "active",
+        "is_suspended": bool(data.get("is_suspended")),
+        "total_karma": int(data.get("total_karma") or 0),
+        "link_karma": int(data.get("link_karma") or 0),
+        "comment_karma": int(data.get("comment_karma") or 0),
+        "created_utc": float(data.get("created_utc") or 0),
+        "verified": bool(data.get("verified")),
+    }
+
+
+async def fetch_karma_from_pool(username: str) -> Optional[Dict[str, Any]]:
+    """Try up to three pooled sessions. A refused cookie is benched, not fatal."""
+    for _ in range(3):
+        entry = COOKIE_POOL.pick()
+        if entry is None:
+            return None
+        try:
+            result = await fetch_about_json(username, entry["cookie"])
+        except Exception as e:
+            print(f"[POOL] {entry['user']} -> {username} raised {type(e).__name__}: {e}")
+            COOKIE_POOL.penalise(entry, "error")
+            continue
+
+        code = result.get("http")
+        if code == 200 and result.get("username"):
+            COOKIE_POOL.reward(entry)
+            return result
+        if code == 404:
+            # The session is fine; the account is not. Nothing to bench.
+            COOKIE_POOL.reward(entry)
+            return {"http": 404, "status": "deleted"}
+        COOKIE_POOL.penalise(entry, str(code))
+        print(f"[POOL] benched {entry['user']} after HTTP {code} for {username}")
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Live profile page — the real-time karma source that needs no proxy.
 #
 # /user/<name>/about.json answers HTTP 403 to a scraped session from a
@@ -1978,7 +2212,12 @@ async def _profile_page(url: str):
     global _REDDIT_429_UNTIL
     headers = dict(_PROFILE_HTML_HEADERS)
     headers["User-Agent"] = _PROFILE_UA
-    if get_raw_reddit_cookie():
+    # Prefer a pooled session: the configured cookie may be anonymous, and an
+    # authenticated client is not metered the same way.
+    pooled_entry = COOKIE_POOL.pick()
+    if pooled_entry:
+        headers["Cookie"] = pooled_entry["cookie"]
+    elif get_raw_reddit_cookie():
         headers["Cookie"] = format_reddit_cookie()
 
     proxy = get_healthy_proxy() if (_PROXY_ENABLED and not _is_circuit_open()) else None
@@ -1996,8 +2235,15 @@ async def _profile_page(url: str):
             )
         if resp.status_code != 429:
             _gap_narrow()
+            if pooled_entry:
+                if resp.status_code == 200:
+                    COOKIE_POOL.reward(pooled_entry)
+                elif resp.status_code in (401, 403):
+                    COOKIE_POOL.penalise(pooled_entry, str(resp.status_code))
             return resp
         _gap_widen()
+        if pooled_entry:
+            COOKIE_POOL.penalise(pooled_entry, "429")
         if attempt < retries:
             pause = backoff * (attempt + 1) + random.uniform(0, 5)
             print(f"[PROFILE] 429 from Reddit — waiting {pause:.0f}s and retrying ({attempt + 1}/{retries})")
@@ -2127,6 +2373,53 @@ async def check_user_endpoint(username: str):
         cached_user = get_from_cache(AUTHOR_CACHE, username.lower())
         if cached_user:
             return Response(content=json.dumps(cached_user), status_code=200, media_type="application/json")
+
+        # ── Pooled session + about.json first ──────────────────────────────
+        # One JSON, one session, the whole record: total/post/comment karma,
+        # join date, suspended flag. Rotating a different cookie per lookup is
+        # what keeps 1 300 accounts inside Reddit's per-session allowance.
+        if os.environ.get("COOKIE_POOL_PRIMARY", "true").lower() != "false" and COOKIE_POOL.entries:
+            pooled = await fetch_karma_from_pool(username)
+            if pooled:
+                pooled_status = pooled.get("status")
+                if pooled_status == "deleted":
+                    payload = {
+                        "success": False,
+                        "message": "User not found",
+                        "data": {"username": username, "status": "deleted"},
+                    }
+                    return Response(content=json.dumps(payload), status_code=404, media_type="application/json")
+                if pooled_status in ("suspended", "banned"):
+                    payload = {
+                        "success": False,
+                        "message": "User suspended",
+                        "data": {"username": username, "status": "banned"},
+                    }
+                    return Response(content=json.dumps(payload), status_code=404, media_type="application/json")
+                if pooled_status == "active":
+                    created_utc = pooled.get("created_utc") or 0
+                    age_days = int((time.time() - created_utc) / 86400) if created_utc else 0
+                    payload = {
+                        "success": True,
+                        "data": {
+                            "username": pooled.get("username") or username,
+                            "status": "active",
+                            "total_karma": pooled.get("total_karma", 0),
+                            "link_karma": pooled.get("link_karma", 0),
+                            "comment_karma": pooled.get("comment_karma", 0),
+                            "account_age_days": age_days,
+                            "karma_source": "about_json",
+                            "verified": bool(pooled.get("verified")),
+                            "discord_id": None,
+                        },
+                    }
+                    set_in_cache(AUTHOR_CACHE, username.lower(), payload, ttl=600)
+                    remember_author(username, payload)
+                    print(
+                        f"[CHECK USER] {username} -> active (json) karma={payload['data']['total_karma']} "
+                        f"age={age_days}d ({int((time.time() - start_time) * 1000)}ms)"
+                    )
+                    return Response(content=json.dumps(payload), status_code=200, media_type="application/json")
 
         # ── Live profile page first ─────────────────────────────────────────
         # about.json is 403 for a scraped session from a datacenter IP, but the
@@ -2625,6 +2918,7 @@ async def health():
             "status": "degraded" if last_probe["at"] and last_probe["reachable"] == 0 else "ok",
             "proxy_enabled": _PROXY_ENABLED,
             "session_cookie_set": bool(get_raw_reddit_cookie()),
+            **COOKIE_POOL.stats(),
             "session_authenticated": bool(_SESSION_STATE.get("authenticated")),
             "session_reddit_user": _SESSION_STATE.get("reddit_user"),
             "session_detail": _SESSION_STATE.get("detail"),
@@ -2689,6 +2983,41 @@ async def probe_proxies() -> Dict[str, Any]:
 class SetProxiesRequest(BaseModel):
     proxies: List[str] = []
     enabled: Optional[bool] = None
+
+
+class PoolCookie(BaseModel):
+    user: str
+    cookie: str
+    expires_at: Optional[int] = None
+
+
+class SetCookiePoolRequest(BaseModel):
+    cookies: List[PoolCookie] = []
+
+
+@app.post("/api/external/admin/set-cookie-pool")
+async def set_cookie_pool_endpoint(payload: SetCookiePoolRequest, request: Request):
+    """Replace the session pool from the caller.
+
+    The service has no database, so the verified pool lives either in the file
+    baked into the image or here, pushed by whoever holds the fresher export.
+    Replacing resets every cookie's health, which is correct: a new pool has
+    not earned the old pool's strikes.
+    """
+    if not _key_ok(request):
+        return _unauthorized()
+    cookies = [c.model_dump() for c in payload.cookies]
+    count = COOKIE_POOL.replace(cookies)
+    print(f"[POOL] replaced at runtime: {count} session cookies")
+    return Response(
+        content=json.dumps({
+            "success": True,
+            "pool_size": count,
+            **COOKIE_POOL.stats(),
+        }),
+        status_code=200,
+        media_type="application/json",
+    )
 
 
 @app.post("/api/external/admin/set-proxies")
