@@ -2000,6 +2000,7 @@ _SESSION_TTL = 300
 
 
 async def reddit_session_state(force: bool = False) -> Dict[str, Any]:
+    global _SESSION_STATE
     now = time.time()
     if not force and now - float(_SESSION_STATE.get("checked_at") or 0) < _SESSION_TTL:
         return _SESSION_STATE
