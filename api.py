@@ -2275,6 +2275,12 @@ async def set_proxies_endpoint(payload: SetProxiesRequest, request: Request):
     PROXIES = cleaned if _PROXY_ENABLED else []
     PROXY_FAILURES.clear()
     PROXY_INDEX = 0
+    # The operator just replaced the pool: whatever the old one was refused for
+    # no longer describes the service. Drop the latched reason so /health and
+    # the sheet sync do not report a fixed problem.
+    global _PROXY_PROVIDER_ERROR, _TUNNEL_REFUSAL_HITS
+    _PROXY_PROVIDER_ERROR = {}
+    _TUNNEL_REFUSAL_HITS = 0
     IS_SINGLE_ROTATING_GATEWAY = len(PROXIES) == 1
     print(f"[PROXY] Pool replaced at runtime: {len(PROXIES)} proxies, enabled={_PROXY_ENABLED}")
     return Response(
