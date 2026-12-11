@@ -35,6 +35,15 @@ async def startup_event():
 
     asyncio.create_task(_deferred_probe())
 
+    async def _session_check():
+        await asyncio.sleep(8)
+        try:
+            await reddit_session_state(force=True)
+        except Exception as e:
+            print(f"[STARTUP] Session check failed: {e}")
+
+    asyncio.create_task(_session_check())
+
 @app.on_event("shutdown")
 async def shutdown_event():
     try:
@@ -1981,6 +1990,54 @@ async def _profile_page(url: str):
     return resp
 
 
+# A stale reddit_session still renders public profile pages, so karma keeps
+# arriving while the session is in fact anonymous — and anonymous is what
+# Reddit rate-limits to a trickle. One /api/v1/me probe tells the difference:
+# an authenticated session returns a username, an anonymous one returns only
+# feature flags.
+_SESSION_STATE: Dict[str, Any] = {"checked_at": 0.0}
+_SESSION_TTL = 300
+
+
+async def reddit_session_state(force: bool = False) -> Dict[str, Any]:
+    now = time.time()
+    if not force and now - float(_SESSION_STATE.get("checked_at") or 0) < _SESSION_TTL:
+        return _SESSION_STATE
+
+    headers = {"Accept": "application/json", "User-Agent": _PROFILE_UA}
+    cookie = get_raw_reddit_cookie()
+    authenticated, identity, error = False, None, None
+    if not cookie:
+        error = "no session cookie configured"
+    else:
+        headers["Cookie"] = format_reddit_cookie()
+        try:
+            async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
+                resp = await session.get(
+                    "https://www.reddit.com/api/v1/me", headers=headers, timeout=15,
+                )
+            if resp.status_code == 200:
+                data = resp.json() if resp.text else {}
+                identity = data.get("name")
+                authenticated = bool(identity)
+                if not authenticated:
+                    error = "cookie present but the session is anonymous — it expired"
+            else:
+                error = f"HTTP {resp.status_code} from /api/v1/me"
+        except Exception as e:
+            error = f"{type(e).__name__}: {e}"
+
+    _SESSION_STATE = {
+        "checked_at": now,
+        "authenticated": authenticated,
+        "reddit_user": identity,
+        "detail": error,
+    }
+    if not authenticated:
+        print(f"[AUTH] Reddit session is not authenticated ({error}) — anonymous limits apply")
+    return _SESSION_STATE
+
+
 async def fetch_profile_html(username: str) -> Optional[Dict[str, Any]]:
     """Real-time karma from the profile page: cookie + browser fingerprint, no
     proxy required.
@@ -2546,6 +2603,9 @@ async def health():
             "status": "degraded" if last_probe["at"] and last_probe["reachable"] == 0 else "ok",
             "proxy_enabled": _PROXY_ENABLED,
             "session_cookie_set": bool(get_raw_reddit_cookie()),
+            "session_authenticated": bool(_SESSION_STATE.get("authenticated")),
+            "session_reddit_user": _SESSION_STATE.get("reddit_user"),
+            "session_detail": _SESSION_STATE.get("detail"),
             "proxy_list_url_set": bool(os.environ.get("PROXY_LIST_URL", "").strip()),
             "proxy_total": len(PROXIES),
             "proxy_healthy": len(healthy),
@@ -2838,6 +2898,7 @@ async def batch_karma_endpoint(payload: BatchKarmaRequest, request: Request):
         return Response(content=json.dumps({"success": False, "message": "usernames list is required"}), status_code=400, media_type="application/json")
 
     unique_inputs = list(dict.fromkeys(raw_list))[:KARMA_BATCH_MAX]
+    session_state = await reddit_session_state()
     sem = asyncio.Semaphore(KARMA_BATCH_CONCURRENCY)
 
     async def _one(raw_name: str):
@@ -2873,6 +2934,11 @@ async def batch_karma_endpoint(payload: BatchKarmaRequest, request: Request):
             # surface "proxy plan out of bandwidth", not "Reddit unreachable".
             "provider_error": provider["reason"] if provider else None,
             "throttled": reddit_throttled(),
+            # Anonymous sessions are the reason a batch crawls: Reddit gives a
+            # logged-in session far more requests. Surfaced per batch so the
+            # sync can say "renew the cookie" instead of "Reddit unreachable".
+            "session_authenticated": bool(session_state.get("authenticated")),
+            "session_detail": session_state.get("detail"),
         }),
         status_code=200,
         media_type="application/json",
