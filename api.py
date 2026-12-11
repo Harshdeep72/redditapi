@@ -2012,7 +2012,7 @@ async def classify_missing_account(username: str) -> Optional[Dict[str, Any]]:
     markup: "This account has been banned" or "nobody on Reddit goes by that
     name". One request, not the three the general page path would spend.
     """
-    for _ in range(2):
+    for _ in range(3):
         entry = COOKIE_POOL.pick()
         if entry is None:
             return None
@@ -2042,10 +2042,13 @@ async def classify_missing_account(username: str) -> Optional[Dict[str, Any]]:
             state = "banned"
         if state:
             return {"status": state}
-        # A page that loaded and says nothing about a ban: the account still
-        # exists, it just had no karma block to parse.
-        return {"status": "unknown"}
-    return None
+        # Roughly one page in three comes back as a client-rendered shell with
+        # no verdict in the markup. That is not evidence of anything, so try
+        # again on a different session before calling it unknown.
+        continue
+    # Three shells in a row: the account is 404 but we cannot name why. The
+    # caller leaves the row untouched rather than guessing a status.
+    return {"status": "unknown"}
 
 
 async def fetch_karma_from_pool(username: str) -> Optional[Dict[str, Any]]:
