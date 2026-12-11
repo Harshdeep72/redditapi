@@ -2461,6 +2461,57 @@ async def reload_proxies_endpoint(request: Request):
     )
 
 
+@app.get("/api/external/debug/fetch")
+async def debug_fetch(request: Request):
+    """Ask the service itself what Reddit answers it.
+
+    Being able to see the status code this host gets, for one URL at a time,
+    is the difference between "our parser is wrong" and "this egress IP is
+    throttled" — the two have very different fixes.
+    """
+    if not _key_ok(request):
+        return _unauthorized()
+    url = (request.query_params.get("url") or "").strip()
+    if not url.startswith("https://"):
+        return Response(
+            content=json.dumps({"success": False, "message": "https url required"}),
+            status_code=400, media_type="application/json",
+        )
+    use_cookie = (request.query_params.get("cookie") or "1") == "1"
+    headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "User-Agent": _PROFILE_UA,
+        "Referer": "https://www.reddit.com/",
+    }
+    if use_cookie and get_raw_reddit_cookie():
+        headers["Cookie"] = format_reddit_cookie()
+    started = time.time()
+    try:
+        async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
+            resp = await session.get(url, headers=headers, timeout=25, allow_redirects=True)
+    except Exception as e:
+        return Response(
+            content=json.dumps({"success": False, "error": f"{type(e).__name__}: {e}"}),
+            status_code=200, media_type="application/json",
+        )
+    text = resp.text or ""
+    return Response(
+        content=json.dumps({
+            "success": True,
+            "url": url,
+            "final_url": str(resp.url),
+            "status": resp.status_code,
+            "bytes": len(text),
+            "ms": int((time.time() - started) * 1000),
+            "has_karma_class": 'class="karma"' in text,
+            "has_karma_testid": 'data-testid="karma-number"' in text,
+            "snippet": re.sub(r"\s+", " ", text[:220]),
+        }),
+        status_code=200, media_type="application/json",
+    )
+
+
 @app.get("/health")
 async def health():
     """Quick health check — confirms the API is up and reports proxy pool size."""
