@@ -222,6 +222,31 @@ def _provider_error_active() -> Optional[dict]:
     return {**_PROXY_PROVIDER_ERROR, "age_secs": int(age)}
 
 
+_TUNNEL_REFUSAL_HITS = 0
+
+
+def _looks_like_tunnel_refusal(err: str) -> bool:
+    e = (err or "").lower()
+    return any(
+        k in e
+        for k in (
+            "connect aborted", "proxyerror", "proxy error", "connection reset",
+            "connection refused", "broken pipe", "errno 104", "errno 111",
+            "tunnel connection failed",
+        )
+    )
+
+
+def _note_tunnel_refusal() -> bool:
+    """Count consecutive tunnel refusals; True once the pool looks dead."""
+    global _TUNNEL_REFUSAL_HITS
+    _TUNNEL_REFUSAL_HITS += 1
+    if _TUNNEL_REFUSAL_HITS >= 3:
+        _TUNNEL_REFUSAL_HITS = 0
+        return True
+    return False
+
+
 def _is_provider_error(status_code: int, headers: dict, body: str) -> Optional[str]:
     """Detect a proxy-provider refusal in a response that came *through* a proxy."""
     h = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
@@ -265,8 +290,9 @@ def _record_proxy_all_timeout() -> None:
 
 def _record_proxy_success() -> None:
     """Called on a successful proxy fetch — resets the circuit breaker counter."""
-    global _PROXY_CONSECUTIVE_TIMEOUTS
+    global _PROXY_CONSECUTIVE_TIMEOUTS, _TUNNEL_REFUSAL_HITS
     _PROXY_CONSECUTIVE_TIMEOUTS = 0
+    _TUNNEL_REFUSAL_HITS = 0
 
 
 def _parse_proxy_lines(lines: list) -> list:
@@ -667,6 +693,18 @@ async def stealth_fetch(url: str, method: str = "GET", allow_redirects: bool = T
                         PROXY_FAILURES[proxy] = PROXY_FAILURES.get(proxy, 0) + 1
                     last_err = f"Proxy error under {impersonate_target}: {type(e).__name__}: {e}"
                     print(f"[PROXY] attempt {attempt+1}/{MAX_RETRIES} error via {proxy}: {last_err}")
+
+                    # The provider can refuse the tunnel without ever answering:
+                    # Webshare closes CONNECT with a reset once the plan is out
+                    # of bandwidth. That is a pool failure, not a Reddit block.
+                    if _looks_like_tunnel_refusal(err_str):
+                        if _note_tunnel_refusal():
+                            _note_provider_error(
+                                "proxy refused the tunnel (CONNECT aborted/reset) — provider plan or credentials"
+                            )
+                            _PROXY_CIRCUIT_OPEN_UNTIL = time.time() + CIRCUIT_RESET_SECS
+                            print("[PROXY] Tunnel refused on every attempt — pool quarantined, no more retries")
+                            break
 
             if all_timed_out:
                 _record_proxy_all_timeout()
