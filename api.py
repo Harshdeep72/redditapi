@@ -48,6 +48,9 @@ PROXY_FILE = "proxies.txt"
 PROXIES: List[str] = []
 PROXY_FAILURES: Dict[str, int] = {}
 MAX_PROXY_FAILURES = 4  # Raised so a noisy proxy doesn't exhaust the pool too fast
+# Statuses that mean "we never got the page": proxy plan/auth failures (402/407),
+# Reddit network-security blocks (403), rate limits (429), legal blocks (451).
+BLOCKED_STATUSES = (402, 403, 407, 429, 451)
 FALLBACK_STATS = {"narrow_hit": 0, "fallback_fired": 0, "fallback_hit": 0, "total_miss": 0}
 
 # Set PROXY_ENABLED=false in HF Space env vars to skip proxy entirely and go
@@ -193,6 +196,49 @@ _PROXY_CIRCUIT_OPEN_UNTIL   = 0.0  # epoch seconds; 0 = closed
 # Reddit JSON is gzip-compressed, so 400 KB covers every realistic payload
 # while protecting against accidentally downloading a huge thread.
 MAX_RESPONSE_BYTES = 400 * 1024
+
+
+# A proxy *provider* can fail pool-wide and permanently for reasons that are
+# nothing to do with Reddit: exhausted bandwidth (HTTP 402), revoked
+# credentials (407), an account suspension. Those must never be read as
+# "Reddit blocked us" and never as "the account is banned" — and retrying five
+# times per URL only wastes the circuit breaker. Latch the reason so /health
+# and the karma sheet sync can say what is actually wrong.
+_PROXY_PROVIDER_ERROR: Dict[str, any] = {}
+PROVIDER_ERROR_TTL = 900  # 15 min; a top-up or credential fix clears it
+
+
+def _note_provider_error(reason: str) -> None:
+    global _PROXY_PROVIDER_ERROR
+    _PROXY_PROVIDER_ERROR = {"reason": reason, "at": time.time()}
+
+
+def _provider_error_active() -> Optional[dict]:
+    if not _PROXY_PROVIDER_ERROR:
+        return None
+    age = time.time() - float(_PROXY_PROVIDER_ERROR.get("at", 0))
+    if age > PROVIDER_ERROR_TTL:
+        return None
+    return {**_PROXY_PROVIDER_ERROR, "age_secs": int(age)}
+
+
+def _is_provider_error(status_code: int, headers: dict, body: str) -> Optional[str]:
+    """Detect a proxy-provider refusal in a response that came *through* a proxy."""
+    h = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    if h.get("x-webshare-error"):
+        return f"webshare {h.get('x-webshare-reason') or h.get('x-webshare-error')}"
+    if h.get("proxy-authenticate") or h.get("proxy-connection") == "close" and status_code in (402, 407):
+        return f"proxy authentication rejected (HTTP {status_code})"
+    if status_code == 402:
+        return "proxy plan out of bandwidth (HTTP 402)"
+    if status_code == 407:
+        return "proxy authentication required (HTTP 407)"
+    lowered = (body or "")[:800].lower()
+    for marker in ("bandwidthlimit", "bandwidth limit", "x-webshare", "payment required",
+                   "proxy authentication", "quota exceeded for proxy"):
+        if marker in lowered:
+            return f"proxy provider error: {marker}"
+    return None
 
 
 def _is_circuit_open() -> bool:
@@ -514,6 +560,7 @@ async def stealth_fetch(url: str, method: str = "GET", allow_redirects: bool = T
       - Cycle through Chrome131, Firefox, and Safari to bypass browser-specific blocks.
       - Direct fallback is only used as a last resort, also cycling through browser signatures.
     """
+    global _PROXY_CIRCUIT_OPEN_UNTIL
     async with _PRIORITY_SEMAPHORE:
         MAX_RETRIES = 5 if IS_SINGLE_ROTATING_GATEWAY else 3
         PROXY_TIMEOUT = 25.0
@@ -572,8 +619,25 @@ async def stealth_fetch(url: str, method: str = "GET", allow_redirects: bool = T
                         )
 
                     body_lower = resp.text[:2000].lower() if resp.text else ""
+
+                    # A provider-side refusal is not a Reddit block: quarantine
+                    # the whole pool, stop retrying, and let the caller fall
+                    # through to whatever direct path exists.
+                    try:
+                        _hdrs = {str(k): str(v) for k, v in (resp.headers or {}).items()}
+                    except Exception:
+                        _hdrs = {}
+                    provider_err = _is_provider_error(resp.status_code, _hdrs, resp.text or "")
+                    if provider_err:
+                        _note_provider_error(provider_err)
+                        _PROXY_CIRCUIT_OPEN_UNTIL = time.time() + CIRCUIT_RESET_SECS
+                        print(f"[PROXY] Provider refused service ({provider_err}) — pool quarantined, no retries")
+                        last_err = f"proxy provider error: {provider_err}"
+                        all_timed_out = False
+                        break
+
                     is_blocked = (
-                        resp.status_code in (403, 429, 503, 520, 521, 522, 523, 524)
+                        resp.status_code in BLOCKED_STATUSES + (503, 520, 521, 522, 523, 524)
                         or "challenge platform" in body_lower
                         or "just a moment" in body_lower
                         or "access denied" in body_lower
@@ -643,10 +707,10 @@ async def stealth_fetch(url: str, method: str = "GET", allow_redirects: bool = T
                         timeout=20.0,
                     )
                 body_lower = resp.text[:2000].lower() if resp.text else ""
-                if resp.status_code not in (403, 429, 503, 520, 521, 522) and "just a moment" not in body_lower:
+                if resp.status_code not in BLOCKED_STATUSES + (503, 520, 521, 522) and "just a moment" not in body_lower:
                     return resp
                 last_err = f"Direct also blocked (HTTP {resp.status_code})"
-                if resp.status_code in (403, 429):
+                if resp.status_code in BLOCKED_STATUSES:
                     # Do not loop to firefox/safari on rate-limit or IP block — that multiplies requests 3x against Reddit
                     break
             except Exception as e:
@@ -745,7 +809,7 @@ async def bulk_stealth_fetch(url: str, method: str = "GET", allow_redirects: boo
                             await resp.aclose()
 
                         is_blocked = (
-                            resp.status_code in (403, 503, 520, 521, 522, 523, 524)
+                            resp.status_code in BLOCKED_STATUSES + (503, 520, 521, 522, 523, 524)
                             or "challenge platform" in body_lower
                             or "just a moment" in body_lower
                         )
@@ -1292,7 +1356,7 @@ async def check_comment(url: str):
             
         # If JSON fetch failed or was blocked by Reddit network security (HTTP 403 / 429),
         # use Reddit's official modern Shreddit frontend endpoint which is NOT blocked on datacenter IPs!
-        if resp is None or resp.status_code in (403, 429):
+        if resp is None or resp.status_code in BLOCKED_STATUSES:
             try:
                 shreddit_url = f"https://www.reddit.com/svc/shreddit/comments/r/{subreddit}/{post_id}?comment={comment_id}&render-mode=partial"
                 shreddit_headers = {
@@ -1532,7 +1596,7 @@ async def check_post(url: str):
             last_err = str(e)
             print(f"[POST] www JSON fetch failed ({e}) — falling back to old.reddit.com HTML")
 
-        if resp is None or resp.status_code in (403, 429):
+        if resp is None or resp.status_code in BLOCKED_STATUSES:
             try:
                 old_html_url = f"https://old.reddit.com/r/{subreddit}/comments/{post_id}/"
                 old_headers = {
@@ -1691,17 +1755,17 @@ async def check_user_endpoint(username: str):
         except Exception as e:
             print(f"[CHECK USER] www JSON fetch failed ({e}) — trying old.reddit.com")
 
-        if resp is None or resp.status_code in (403, 429):
+        if resp is None or resp.status_code in BLOCKED_STATUSES:
             try:
                 old_resp = await stealth_fetch(f"https://old.reddit.com/user/{username}/about.json?raw_json=1")
-                if old_resp is not None and old_resp.status_code not in (403, 429):
+                if old_resp is not None and old_resp.status_code not in BLOCKED_STATUSES:
                     resp = old_resp
             except Exception as e:
                 print(f"[CHECK USER] old JSON fetch failed ({e})")
 
         # If JSON failed or was blocked with 403 / 429, only detect explicit deleted/suspended pages
         # (never fabricate karma/age from a challenge/block HTML page)
-        if resp is None or resp.status_code in (403, 429):
+        if resp is None or resp.status_code in BLOCKED_STATUSES:
             try:
                 p_url = f"https://www.reddit.com/user/{username}/"
                 p_headers = {
@@ -1733,7 +1797,7 @@ async def check_user_endpoint(username: str):
             except Exception as pe:
                 print(f"[CHECK USER WEB ERROR] {pe}")
 
-        if resp is None or resp.status_code in (403, 429):
+        if resp is None or resp.status_code in BLOCKED_STATUSES:
             stale = recall_author(username)
             body: Dict[str, Any] = {"success": False, "message": "Reddit API unreachable"}
             if stale:
@@ -2068,6 +2132,7 @@ async def health():
             "proxy_circuit_open": circuit_open,
             "proxy_circuit_resets_in_secs": circuit_resets_in,
             "proxy_consecutive_timeouts": _PROXY_CONSECUTIVE_TIMEOUTS,
+        "proxy_provider_error": _provider_error_active(),
             "reddit_reachable": last_probe["reachable"] > 0 if last_probe["at"] else None,
             "proxy_probe_at": int(last_probe["at"]) if last_probe["at"] else None,
             "proxy_probe": last_probe["results"],
@@ -2362,8 +2427,16 @@ async def batch_karma_endpoint(payload: BatchKarmaRequest, request: Request):
                 return raw_name, {"success": False, "message": str(exc), "data": None}
 
     pairs = await asyncio.gather(*(_one(u) for u in unique_inputs))
+    provider = _provider_error_active()
     return Response(
-        content=json.dumps({"success": True, "count": len(pairs), "results": dict(pairs)}),
+        content=json.dumps({
+            "success": True,
+            "count": len(pairs),
+            "results": dict(pairs),
+            # Present only when the pool itself is broken — the caller should
+            # surface "proxy plan out of bandwidth", not "Reddit unreachable".
+            "provider_error": provider["reason"] if provider else None,
+        }),
         status_code=200,
         media_type="application/json",
     )
