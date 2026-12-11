@@ -1,5 +1,6 @@
 import os
 import re
+import hmac
 import json
 import time
 import random
@@ -21,6 +22,17 @@ async def startup_event():
         print("[STARTUP] Database connection initialized successfully.")
     except Exception as e:
         print(f"[STARTUP] Error initializing database: {e}")
+
+    # Verify each proxy can actually reach Reddit (a reachable TCP port is not
+    # proof: free/socks lists routinely block Reddit at the exit node).
+    async def _deferred_probe():
+        await asyncio.sleep(5)
+        try:
+            await probe_proxies()
+        except Exception as e:
+            print(f"[STARTUP] Proxy probe failed: {e}")
+
+    asyncio.create_task(_deferred_probe())
 
 @app.on_event("shutdown")
 async def shutdown_event():
@@ -69,6 +81,60 @@ SHORTLINK_CACHE: Dict[str, Any] = {}
 POST_CACHE: Dict[str, Any] = {}
 COMMENT_CACHE: Dict[str, Any] = {}
 AUTHOR_CACHE: Dict[str, Any] = {}
+
+# Last known-good karma per account. When Reddit is unreachable (dead proxy,
+# expired cookie, IP block) we serve this instead of failing the whole sheet
+# sync, flagged `stale: true`, and never as a fresh verification result.
+KARMA_STALE: Dict[str, Any] = {}
+KARMA_STALE_TTL = 7 * 24 * 3600
+
+
+def remember_author(username: str, result: dict) -> None:
+    if not username:
+        return
+    KARMA_STALE[username.lower()] = {"result": result, "saved_at": time.time()}
+
+
+def recall_author(username: str) -> Optional[dict]:
+    entry = KARMA_STALE.get((username or "").lower())
+    if not entry:
+        return None
+    age = time.time() - entry["saved_at"]
+    if age > KARMA_STALE_TTL:
+        return None
+    return {"result": entry["result"], "age_secs": int(age)}
+
+
+# -----------------------------------------------------------------------
+# Shared-secret gate for the bulk/karma service.
+#
+# The karma sheet sync asks for thousands of profiles. Running it against the
+# same instance the bot uses for live verification starves the priority
+# semaphore, so it gets its own deployment (`reddit-karma-api`) with
+# KARMA_API_KEY set. When the variable is absent — the main OSINT service —
+# nothing is gated and behaviour is byte-for-byte what it was.
+# -----------------------------------------------------------------------
+KARMA_API_KEY = os.environ.get("KARMA_API_KEY", "").strip()
+KARMA_BATCH_MAX = max(1, min(100, int(os.environ.get("KARMA_BATCH_MAX", "30") or 30)))
+KARMA_BATCH_CONCURRENCY = max(1, min(20, int(os.environ.get("KARMA_BATCH_CONCURRENCY", "5") or 5)))
+
+
+def _key_ok(request: Optional[Request]) -> bool:
+    if not KARMA_API_KEY:
+        return True
+    if request is None:
+        return False
+    provided = request.headers.get("x-api-key") or request.headers.get("x-karma-key") or ""
+    return hmac.compare_digest(provided.strip(), KARMA_API_KEY)
+
+
+def _unauthorized() -> Response:
+    return Response(
+        content=json.dumps({"success": False, "message": "Unauthorized"}),
+        status_code=401,
+        media_type="application/json",
+    )
+
 
 def get_from_cache(cache: dict, key: str) -> Optional[Any]:
     if key in cache:
@@ -179,8 +245,11 @@ def _parse_proxy_lines(lines: list) -> list:
         if not line or line.startswith("#"):
             continue
 
-        # If the user provides a full URL with scheme, keep it
-        if line.startswith("http://") or line.startswith("https://") or line.startswith("socks5://") or line.startswith("socks5h://"):
+        # If the user provides a full URL with scheme, keep it.
+        # socks4/socks4a are supported by curl_cffi too, and free proxy lists
+        # are almost entirely socks4 — parsing those as http:// silently
+        # breaks every request through them.
+        if re.match(r"^(?:https?|socks4a?|socks5h?)://", line, re.I):
             formatted.append(line)
             continue
 
@@ -1650,7 +1719,12 @@ async def check_user_endpoint(username: str):
                 print(f"[CHECK USER WEB ERROR] {pe}")
 
         if resp is None or resp.status_code in (403, 429):
-            return Response(content=json.dumps({"success": False, "message": "Reddit API unreachable"}), status_code=403, media_type="application/json")
+            stale = recall_author(username)
+            body: Dict[str, Any] = {"success": False, "message": "Reddit API unreachable"}
+            if stale:
+                body["stale"] = stale["result"]
+                body["stale_age_secs"] = stale["age_secs"]
+            return Response(content=json.dumps(body), status_code=403, media_type="application/json")
             
         if resp.status_code == 200:
             data = resp.json()
@@ -1686,6 +1760,7 @@ async def check_user_endpoint(username: str):
                 }
             }
             set_in_cache(AUTHOR_CACHE, username.lower(), result, ttl=600)
+            remember_author(username, result)
             print(f"[CHECK USER] {username} -> {status} ({int((time.time() - start_time)*1000)}ms)")
             return Response(content=json.dumps(result), status_code=200, media_type="application/json")
             
@@ -1713,6 +1788,7 @@ async def check_user_endpoint(username: str):
                     "discord_id": None
                 }
             }
+            remember_author(username, result)
             return Response(content=json.dumps(result), status_code=404, media_type="application/json")
             
         else:
@@ -1940,7 +2016,9 @@ async def fallback_stats():
 
 
 @app.get("/api/external/admin/reload-proxies")
-async def reload_proxies_endpoint():
+async def reload_proxies_endpoint(request: Request):
+    if not _key_ok(request):
+        return _unauthorized()
     """Hot-reload proxies.txt without restarting the Space."""
     old_count = len(PROXIES)
     load_proxies()
@@ -1962,9 +2040,10 @@ async def health():
     healthy = [p for p in PROXIES if PROXY_FAILURES.get(p, 0) < MAX_PROXY_FAILURES]
     circuit_open = _is_circuit_open()
     circuit_resets_in = max(0, int(_PROXY_CIRCUIT_OPEN_UNTIL - time.time())) if circuit_open else 0
+    last_probe = PROXY_PROBE_CACHE
     return Response(
         content=json.dumps({
-            "status": "ok",
+            "status": "degraded" if last_probe["at"] and last_probe["reachable"] == 0 else "ok",
             "proxy_enabled": _PROXY_ENABLED,
             "session_cookie_set": bool(get_raw_reddit_cookie()),
             "proxy_list_url_set": bool(os.environ.get("PROXY_LIST_URL", "").strip()),
@@ -1974,15 +2053,75 @@ async def health():
             "proxy_circuit_open": circuit_open,
             "proxy_circuit_resets_in_secs": circuit_resets_in,
             "proxy_consecutive_timeouts": _PROXY_CONSECUTIVE_TIMEOUTS,
+            "reddit_reachable": last_probe["reachable"] > 0 if last_probe["at"] else None,
+            "proxy_probe_at": int(last_probe["at"]) if last_probe["at"] else None,
+            "proxy_probe": last_probe["results"],
             "fallback_stats": FALLBACK_STATS,
+            "karma_gated": bool(KARMA_API_KEY),
+            "karma_batch_max": KARMA_BATCH_MAX,
+            "karma_batch_concurrency": KARMA_BATCH_CONCURRENCY,
         }),
         status_code=200, media_type="application/json"
     )
 
 
+PROXY_PROBE_CACHE: Dict[str, Any] = {"at": 0.0, "results": {}, "reachable": 0}
+PROXY_PROBE_URL = os.environ.get("PROXY_PROBE_URL", "https://www.reddit.com/robots.txt")
+_PROBE_SEMAPHORE = asyncio.Semaphore(10)
+
+
+async def _probe_one_proxy(proxy: str) -> tuple:
+    async with _PROBE_SEMAPHORE:
+        started = time.time()
+        try:
+            async with cffi_requests.AsyncSession(
+                impersonate="chrome131", proxies={"http": proxy, "https": proxy}, verify=False
+            ) as session:
+                resp = await session.get(PROXY_PROBE_URL, timeout=12)
+            return proxy, {
+                "status": resp.status_code,
+                "ms": int((time.time() - started) * 1000),
+                "ok": resp.status_code < 400,
+            }
+        except Exception as e:
+            return proxy, {"status": 0, "ms": int((time.time() - started) * 1000), "ok": False, "error": type(e).__name__}
+
+
+async def probe_proxies() -> Dict[str, Any]:
+    """Actually request Reddit through every proxy. `proxy_healthy` in /health
+    only counts local failure counters, which says nothing about whether the
+    exit IP is blocked — this is the check that does."""
+    results = {}
+    if PROXIES:
+        pairs = await asyncio.gather(*(_probe_one_proxy(p) for p in PROXIES))
+        results = dict(pairs)
+    reachable = sum(1 for r in results.values() if r.get("ok"))
+    PROXY_PROBE_CACHE.update({"at": time.time(), "results": results, "reachable": reachable})
+    print(f"[PROBE] {reachable}/{len(results)} proxies can reach {PROXY_PROBE_URL}")
+    return PROXY_PROBE_CACHE
+
+
+@app.post("/api/external/admin/probe-proxies")
+async def probe_proxies_endpoint(request: Request):
+    if not _key_ok(request):
+        return _unauthorized()
+    cache = await probe_proxies()
+    return Response(
+        content=json.dumps({
+            "probe_url": PROXY_PROBE_URL,
+            "proxy_total": len(cache["results"]),
+            "reachable": cache["reachable"],
+            "results": cache["results"],
+        }),
+        status_code=200, media_type="application/json",
+    )
+
+
 @app.post("/reload-proxies")
-async def reload_proxies_legacy_endpoint():
+async def reload_proxies_legacy_endpoint(request: Request):
     """Reload proxy list from proxies.txt + PROXY_LIST_URL without restarting."""
+    if not _key_ok(request):
+        return _unauthorized()
     old_count = len(PROXIES)
     PROXY_FAILURES.clear()
     load_proxies()
@@ -2122,20 +2261,36 @@ class BatchKarmaRequest(BaseModel):
 
 
 @app.post("/api/external/batch/karma")
-async def batch_karma_endpoint(payload: BatchKarmaRequest):
-    """Fetch karma, age, and status for up to 30 Reddit accounts concurrently."""
+async def batch_karma_endpoint(payload: BatchKarmaRequest, request: Request):
+    """Fetch karma, age, and status for a batch of Reddit accounts concurrently.
+
+    This is the endpoint the karma sheet sync owns. The cap and the per-batch
+    concurrency are env-tunable so the dedicated karma deployment can be sized
+    independently of the main OSINT service.
+    """
+    if not _key_ok(request):
+        return _unauthorized()
     raw_list = [u.strip() for u in (payload.usernames or []) if u and u.strip()]
     if not raw_list:
         return Response(content=json.dumps({"success": False, "message": "usernames list is required"}), status_code=400, media_type="application/json")
 
-    unique_inputs = list(dict.fromkeys(raw_list))[:30]
-    sem = asyncio.Semaphore(5)
+    unique_inputs = list(dict.fromkeys(raw_list))[:KARMA_BATCH_MAX]
+    sem = asyncio.Semaphore(KARMA_BATCH_CONCURRENCY)
 
     async def _one(raw_name: str):
         async with sem:
             try:
                 res = await check_user_endpoint(raw_name)
                 body = json.loads(res.body.decode("utf-8"))
+                # Upstream could not reach Reddit: serve the last known-good
+                # snapshot instead of failing the whole sheet sync.
+                if not body.get("success") and "unreachable" in str(body.get("message", "")).lower():
+                    stale = recall_author(raw_name)
+                    if stale and stale["result"].get("success"):
+                        live = dict(stale["result"])
+                        live["stale"] = True
+                        live["stale_age_secs"] = stale["age_secs"]
+                        return raw_name, live
                 return raw_name, body
             except Exception as exc:
                 return raw_name, {"success": False, "message": str(exc), "data": None}
