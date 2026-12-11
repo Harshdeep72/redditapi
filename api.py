@@ -1814,7 +1814,16 @@ async def check_post(url: str):
 # for ~200 requests and then everything is 429 for a while. Pace the page loads
 # with a global gap and latch the throttle so a batch can stop instead of
 # burning the next hour of requests on refusals.
-_PROFILE_GAP_S = max(0.0, float(os.environ.get("PROFILE_MIN_GAP_MS", "1500")) / 1000.0)
+# The gap between profile loads is not a constant because nobody can state
+# Reddit's anonymous allowance: it depends on the IP's history and on whether
+# the session cookie is still authenticated. So it is learned — widen on a 429,
+# narrow on a success — and it settles wherever this egress stops being refused.
+_PROFILE_GAP_FLOOR_S = max(0.0, float(os.environ.get("PROFILE_MIN_GAP_MS", "3000")) / 1000.0)
+_PROFILE_GAP_CEIL_S = max(
+    _PROFILE_GAP_FLOOR_S,
+    float(os.environ.get("PROFILE_MAX_GAP_MS", "45000")) / 1000.0,
+)
+_PROFILE_GAP_S = _PROFILE_GAP_FLOOR_S
 _PROFILE_429_COOLDOWN = int(os.environ.get("PROFILE_429_COOLDOWN_SECS", "300"))
 _LAST_PROFILE_TS = 0.0
 _REDDIT_429_UNTIL = 0.0
@@ -1830,6 +1839,16 @@ def _profile_pace_lock() -> asyncio.Lock:
 
 def reddit_throttled() -> bool:
     return time.time() < _REDDIT_429_UNTIL
+
+
+def _gap_widen() -> None:
+    global _PROFILE_GAP_S
+    _PROFILE_GAP_S = min(_PROFILE_GAP_CEIL_S, max(_PROFILE_GAP_S, 0.5) * 2)
+
+
+def _gap_narrow() -> None:
+    global _PROFILE_GAP_S
+    _PROFILE_GAP_S = max(_PROFILE_GAP_FLOOR_S, _PROFILE_GAP_S * 0.97)
 
 
 async def _pace_profile() -> None:
@@ -1948,13 +1967,13 @@ def parse_profile_html(html: str) -> Dict[str, Any]:
 
 
 async def _profile_page(url: str):
-    """One page load, paced, with a bounded retry on 429.
+    """One page load at the currently-learned pace, with one retry on 429.
 
-    Reddit's throttle comes in two sizes: a short one that a pause of tens of
-    seconds clears, and a long one that only an idle session recovers from.
-    Latching a full cooldown on the first 429 turned the short kind into the
-    long kind for everybody else in the batch, so the retries come first and
-    the latch is the last resort.
+    The pause before the retry is the learned gap, which doubles each time
+    Reddit refuses and decays on every success, so the service finds its own
+    ceiling instead of trusting a number I guessed. If the retry is refused
+    too, the batch stops: burning the remaining budget on refusals only digs
+    the hole deeper.
     """
     global _REDDIT_429_UNTIL
     headers = dict(_PROFILE_HTML_HEADERS)
@@ -1976,7 +1995,9 @@ async def _profile_page(url: str):
                 url, headers=headers, proxies=proxies_cfg, timeout=timeout, allow_redirects=True,
             )
         if resp.status_code != 429:
+            _gap_narrow()
             return resp
+        _gap_widen()
         if attempt < retries:
             pause = backoff * (attempt + 1) + random.uniform(0, 5)
             print(f"[PROFILE] 429 from Reddit — waiting {pause:.0f}s and retrying ({attempt + 1}/{retries})")
