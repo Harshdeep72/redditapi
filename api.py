@@ -230,11 +230,23 @@ def _looks_like_tunnel_refusal(err: str) -> bool:
     return any(
         k in e
         for k in (
-            "connect aborted", "proxyerror", "proxy error", "connection reset",
-            "connection refused", "broken pipe", "errno 104", "errno 111",
-            "tunnel connection failed",
+            "connect aborted", "connect tunnel failed", "tunnel connection failed",
+            "proxyerror", "proxy error", "connection reset", "connection refused",
+            "broken pipe", "errno 104", "errno 111",
         )
     )
+
+
+def _provider_error_from_error_text(err: str) -> Optional[str]:
+    """curl-cffi surfaces the proxy's status inside the exception text
+    (`CONNECT tunnel failed, response 402`) — there is no response object to
+    inspect, so the status is recovered from the message."""
+    e = (err or "").lower()
+    if "response 402" in e or "402 payment required" in e or "bandwidthlimit" in e:
+        return "proxy plan out of bandwidth (HTTP 402 on CONNECT)"
+    if "response 407" in e or "proxy authentication" in e or "407 proxy" in e:
+        return "proxy authentication rejected (HTTP 407)"
+    return None
 
 
 def _note_tunnel_refusal() -> bool:
@@ -697,6 +709,13 @@ async def stealth_fetch(url: str, method: str = "GET", allow_redirects: bool = T
                     # The provider can refuse the tunnel without ever answering:
                     # Webshare closes CONNECT with a reset once the plan is out
                     # of bandwidth. That is a pool failure, not a Reddit block.
+                    hard_reason = _provider_error_from_error_text(err_str)
+                    if hard_reason:
+                        _note_provider_error(hard_reason)
+                        _PROXY_CIRCUIT_OPEN_UNTIL = time.time() + CIRCUIT_RESET_SECS
+                        print(f"[PROXY] Provider refused service ({hard_reason}) — pool quarantined, no retries")
+                        last_err = f"proxy provider error: {hard_reason}"
+                        break
                     if _looks_like_tunnel_refusal(err_str):
                         if _note_tunnel_refusal():
                             _note_provider_error(
