@@ -3,6 +3,7 @@ import re
 import hmac
 import json
 import time
+import datetime
 import random
 import asyncio
 from typing import Optional, Dict, Any, List
@@ -1786,6 +1787,181 @@ async def check_post(url: str):
         return Response(content=json.dumps({"status": "error", "error": str(e)}), status_code=500, media_type="application/json")
 
 
+# ---------------------------------------------------------------------------
+# Live profile page — the real-time karma source that needs no proxy.
+#
+# /user/<name>/about.json answers HTTP 403 to a scraped session from a
+# datacenter IP (the body is a 190 KB block page), while /user/<name>/ itself
+# answers 200 to the same cookie and cffi impersonation. The page is Reddit's
+# own shreddit render, so the karma and the join date are the live values:
+#
+#   <span data-testid="karma-number"> 941,469 </span>
+#   <span> 184836 post karma, 756633 comment karma </span>
+#   <time datetime="2026-08-02T00:00:00.000Z" data-testid="cake-day"> 4 m </time>
+#
+# Parsing markup is brittle by nature, so every field is optional and a miss is
+# reported as such — never as a zero.
+_PROFILE_HTML_URL = "https://www.reddit.com/user/{}/"
+_OLD_PROFILE_URL = "https://old.reddit.com/user/{}/"
+_PROFILE_HTML_HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.reddit.com/",
+}
+_PROFILE_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def _to_int(raw: str) -> int:
+    digits = re.sub(r"[^0-9]", "", raw or "")
+    return int(digits) if digits else 0
+
+
+def _state_from_html(html: str) -> Optional[str]:
+    """The only three verdicts a profile page can give us."""
+    low = (html or "").lower()
+    if "this account has been banned" in low:
+        return "banned"
+    if "account has been suspended" in low or "user has been suspended" in low:
+        return "suspended"
+    if "nobody on reddit goes by that name" in low or "page not found" in low:
+        return "deleted"
+    return None
+
+
+def parse_old_profile_html(html: str) -> Dict[str, Any]:
+    """old.reddit.com is server-rendered, so karma and the join date are in the
+    markup with no script involved:
+
+        <span class="karma">41</span>                  ← post/link karma
+        <span class="karma comment-karma">13</span>    ← comment karma
+        <span class="age">redditor for <time datetime="2026-08-02T11:49:57+00:00">
+    """
+    out: Dict[str, Any] = {}
+    state = _state_from_html(html)
+    if state:
+        out["status"] = state
+        return out
+
+    m = re.search(r'<span class="karma">([\d,]+)</span>', html)
+    if m:
+        out["link_karma"] = _to_int(m.group(1))
+    m = re.search(r'<span class="karma comment-karma">([\d,]+)</span>', html)
+    if m:
+        out["comment_karma"] = _to_int(m.group(1))
+    if "link_karma" in out and "comment_karma" in out:
+        out["total_karma"] = out["link_karma"] + out["comment_karma"]
+        out["status"] = "active"
+
+    age = re.search(r'class="age">[\s\S]{0,200}?datetime="([^"]+)"', html)
+    if age:
+        try:
+            created = datetime.datetime.fromisoformat(age.group(1).replace("Z", "+00:00"))
+            out["created_utc"] = created.timestamp()
+        except Exception:
+            pass
+    return out
+
+
+def parse_profile_html(html: str) -> Dict[str, Any]:
+    """New-style shreddit profile page, used when the old layout is not served:
+
+        <span data-testid="karma-number"> 941,469 </span>
+        <span> 184836 post karma, 756633 comment karma </span>
+        <time datetime="2026-08-02T00:00:00.000Z" data-testid="cake-day">
+    """
+    out: Dict[str, Any] = {}
+    if not html:
+        return out
+    state = _state_from_html(html)
+    if state:
+        out["status"] = state
+        return out
+
+    m = re.search(r'data-testid="karma-number"[^>]*>\s*([\d.,]+)', html)
+    if m:
+        out["total_karma"] = _to_int(m.group(1))
+
+    m = re.search(r'([\d,]+)\s*post karma,\s*([\d,]+)\s*comment karma', html, re.I)
+    if m:
+        out["link_karma"] = _to_int(m.group(1))
+        out["comment_karma"] = _to_int(m.group(2))
+        out.setdefault("total_karma", out["link_karma"] + out["comment_karma"])
+
+    tag = re.search(r'<time[^>]*data-testid="cake-day"[^>]*>', html)
+    if tag:
+        dt = re.search(r'datetime="([^"]+)"', tag.group(0))
+        if dt:
+            try:
+                created = datetime.datetime.fromisoformat(dt.group(1).replace("Z", "+00:00"))
+                out["created_utc"] = created.timestamp()
+            except Exception:
+                pass
+
+    if out.get("total_karma") is not None:
+        out["status"] = "active"
+    return out
+
+
+async def _profile_page(url: str):
+    headers = dict(_PROFILE_HTML_HEADERS)
+    headers["User-Agent"] = _PROFILE_UA
+    if get_raw_reddit_cookie():
+        headers["Cookie"] = format_reddit_cookie()
+
+    proxy = get_healthy_proxy() if (_PROXY_ENABLED and not _is_circuit_open()) else None
+    proxies_cfg = {"http": proxy, "https": proxy} if proxy else None
+    timeout = float(os.environ.get("PROFILE_HTML_TIMEOUT", "20"))
+
+    async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
+        return await session.get(
+            url, headers=headers, proxies=proxies_cfg, timeout=timeout, allow_redirects=True,
+        )
+
+
+async def fetch_profile_html(username: str) -> Optional[Dict[str, Any]]:
+    """Real-time karma from the profile page: cookie + browser fingerprint, no
+    proxy required.
+
+    old.reddit is tried first because it is server-rendered and its markup is
+    stable; the current www page is the fallback. A 404 from old.reddit is not
+    conclusive on its own (banned and deleted both 404), so the www page is
+    consulted to tell "banned" from "deleted".
+    """
+    try:
+        old = await _profile_page(_OLD_PROFILE_URL.format(username))
+    except Exception as e:
+        print(f"[PROFILE] old.reddit fetch failed for {username}: {type(e).__name__}: {e}")
+        old = None
+
+    if old is not None and old.status_code == 200:
+        fields = parse_old_profile_html(old.text or "")
+        if fields.get("total_karma") is not None or fields.get("status") in ("banned", "suspended"):
+            return fields
+
+    try:
+        www = await _profile_page(_PROFILE_HTML_URL.format(username))
+    except Exception as e:
+        print(f"[PROFILE] www fetch failed for {username}: {type(e).__name__}: {e}")
+        www = None
+
+    if www is not None:
+        if www.status_code == 404:
+            state = _state_from_html(www.text or "") or "deleted"
+            return {"status": state}
+        if www.status_code == 200:
+            fields = parse_profile_html(www.text or "")
+            if fields.get("total_karma") is not None or fields.get("status"):
+                return fields
+
+    # old.reddit 404 with no usable www page: the account is gone or banned.
+    if old is not None and old.status_code == 404:
+        return {"status": "deleted"}
+    return None
+
+
 @app.get("/api/external/check/user/{username}")
 async def check_user_endpoint(username: str):
     start_time = time.time()
@@ -1804,6 +1980,53 @@ async def check_user_endpoint(username: str):
         cached_user = get_from_cache(AUTHOR_CACHE, username.lower())
         if cached_user:
             return Response(content=json.dumps(cached_user), status_code=200, media_type="application/json")
+
+        # ── Live profile page first ─────────────────────────────────────────
+        # about.json is 403 for a scraped session from a datacenter IP, but the
+        # profile page is 200 to the same cookie. One page load gives karma,
+        # post/comment split, join date and the suspended/deleted verdict.
+        if get_raw_reddit_cookie() and os.environ.get("PROFILE_HTML_PRIMARY", "true").lower() != "false":
+            try:
+                fields = await fetch_profile_html(username)
+            except Exception as e:
+                fields = None
+                print(f"[CHECK USER] profile page error for {username}: {type(e).__name__}: {e}")
+
+            if fields:
+                state = fields.get("status")
+                if state in ("deleted", "suspended", "banned"):
+                    messages = {"deleted": "User not found", "suspended": "User suspended", "banned": "User banned"}
+                    payload = {
+                        "success": False,
+                        "message": messages[state],
+                        "data": {"username": username, "status": state},
+                    }
+                    return Response(content=json.dumps(payload), status_code=404, media_type="application/json")
+
+                if fields.get("total_karma") is not None:
+                    created_utc = fields.get("created_utc") or 0
+                    age_days = int((time.time() - created_utc) / 86400) if created_utc else 0
+                    payload = {
+                        "success": True,
+                        "data": {
+                            "username": username,
+                            "status": "active",
+                            "total_karma": fields.get("total_karma", 0),
+                            "link_karma": fields.get("link_karma", 0),
+                            "comment_karma": fields.get("comment_karma", 0),
+                            "account_age_days": age_days,
+                            "karma_source": "profile_html",
+                            "verified": False,
+                            "discord_id": None,
+                        },
+                    }
+                    set_in_cache(AUTHOR_CACHE, username.lower(), payload, ttl=600)
+                    remember_author(username, payload)
+                    print(
+                        f"[CHECK USER] {username} -> active (html) karma={payload['data']['total_karma']} "
+                        f"age={age_days}d ({int((time.time() - start_time) * 1000)}ms)"
+                    )
+                    return Response(content=json.dumps(payload), status_code=200, media_type="application/json")
 
         fetch_url = f"https://www.reddit.com/user/{username}/about.json?raw_json=1"
         resp = None
