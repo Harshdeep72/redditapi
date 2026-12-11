@@ -2004,6 +2004,11 @@ async def fetch_profile_html(username: str) -> Optional[Dict[str, Any]]:
         if fields.get("total_karma") is not None or fields.get("status") in ("banned", "suspended"):
             return fields
 
+    # A throttled old.reddit means every following request is throttled too —
+    # asking www would just spend the retry budget on the same 429.
+    if old is not None and old.status_code == 429:
+        return None
+
     try:
         www = await _profile_page(_PROFILE_HTML_URL.format(username))
     except Exception as e:
