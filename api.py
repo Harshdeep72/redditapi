@@ -609,6 +609,7 @@ async def search_refresh_endpoint(request: Request):
         body = {}
     tab = str((body or {}).get("tab") or "").strip()
     row = (body or {}).get("row")
+    clear_status = (body or {}).get("clearStatus") is True
     if not tab or row in (None, ""):
         return Response(
             content=json.dumps({"success": False, "message": "tab and row are required"}),
@@ -629,7 +630,7 @@ async def search_refresh_endpoint(request: Request):
         async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
             resp = await session.post(
                 refresh_url,
-                data=json.dumps({"tab": tab, "row": int(row)}),
+                data=json.dumps({"tab": tab, "row": int(row), "clearStatus": clear_status}),
                 headers=headers,
                 timeout=90,
             )

@@ -71,6 +71,8 @@
   .livehead{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;margin-bottom:8px}
   .livehead b{font-size:17px}
   td.left{text-align:left}
+  button.fix{margin:1px 2px}
+  button.fix.danger{color:var(--bad);border-color:#6e2a2a}
   .hint{color:var(--dim);font-size:11.5px;margin-top:8px}
   .scroll{max-height:280px;overflow:auto}
   footer{color:var(--dim);font-size:11px;padding:0 20px 24px;max-width:1500px;margin:0 auto}
@@ -346,6 +348,11 @@ function renderSearch(d){
       matches.map((m, i) => {
         const c = comps[i] || { verdict: 'unverifiable', detail: '' };
         const canFix = c.verdict === 'stale_karma' || c.verdict === 'stale_status' || c.verdict === 'karma_missing';
+        // A stored Banned/Deleted on a live account is the common wrong row.
+        // Clearing it is a deliberate click, not part of "Fix row": operators
+        // also mark subreddit bans in that column, and those are real.
+        const canClear = c.verdict === 'stale_status' && live.status === 'active' &&
+          /^(banned|deleted)$/i.test(String(m.status || ''));
         return `<tr>
           <td>${esc(m.tab)}</td>
           <td>${esc(m.row)}</td>
@@ -355,7 +362,8 @@ function renderSearch(d){
           <td class="left muted">${esc(m.updated || '—')}</td>
           <td class="left"><span class="verdict ${esc(c.verdict)}">${esc(VERDICT_LABEL[c.verdict] || c.verdict)}</span>
               <div class="muted" style="font-size:11px">${esc(c.detail || '')}</div></td>
-          <td>${canFix ? `<button class="fix" data-tab="${esc(m.tab)}" data-row="${esc(m.row)}">Fix row</button>` : ''}</td>
+          <td class="left">${canFix ? `<button class="fix" data-tab="${esc(m.tab)}" data-row="${esc(m.row)}">Fix row</button>` : ''}
+              ${canClear ? `<button class="fix danger" data-tab="${esc(m.tab)}" data-row="${esc(m.row)}" data-clear="1">Clear status</button>` : ''}</td>
         </tr>`;
       }).join('') + '</tbody></table></div>'
     : `<div class="muted">No row in the workbook carries <b>${esc(d.username)}</b>.${sheet.error ? ` <span class="err">(${esc(sheet.error)})</span>` : ''}</div>`;
@@ -374,12 +382,13 @@ $('qresult').addEventListener('click', async (ev) => {
   const btn = ev.target.closest('button.fix');
   if (!btn) return;
   const tab = btn.dataset.tab, rowNum = btn.dataset.row;
-  btn.disabled = true; btn.textContent = 'checking…';
+  const clearStatus = btn.dataset.clear === '1';
+  btn.disabled = true; btn.textContent = clearStatus ? 'clearing…' : 'checking…';
   try {
     const res = await fetch('/api/external/search/refresh', {
       method: 'POST',
       headers: { 'x-api-key': key(), 'content-type': 'application/json' },
-      body: JSON.stringify({ tab, row: Number(rowNum) })
+      body: JSON.stringify({ tab, row: Number(rowNum), clearStatus })
     });
     const d = await res.json();
     if (!d.success) {
