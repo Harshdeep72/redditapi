@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reddit Karma API — Dashboard</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --panel2:#1c2129; --line:#2a313a;
+    --text:#e6edf3; --dim:#8b949e; --ok:#3fb950; --warn:#d29922; --bad:#f85149;
+    --accent:#58a6ff; --pool:#3fb950; --bench:#d29922;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  a{color:var(--accent);text-decoration:none}
+  header{display:flex;flex-wrap:wrap;gap:14px;align-items:center;
+    padding:14px 20px;border-bottom:1px solid var(--line);background:#0b0f14;position:sticky;top:0;z-index:5}
+  header h1{font-size:15px;margin:0;font-weight:600;letter-spacing:.3px}
+  .pill{padding:2px 9px;border-radius:999px;font-size:11px;border:1px solid var(--line);color:var(--dim)}
+  .pill.ok{color:var(--ok);border-color:#1f6f34;background:#0d2818}
+  .pill.bad{color:var(--bad);border-color:#6e2a2a;background:#2a1111}
+  .pill.warn{color:var(--warn);border-color:#6b5320;background:#241d08}
+  .grow{flex:1}
+  .keybox{display:flex;gap:6px;align-items:center}
+  input[type=password],input[type=text]{background:#0b0f14;border:1px solid var(--line);
+    color:var(--text);border-radius:6px;padding:5px 8px;font:inherit;min-width:190px}
+  button{background:#21262d;border:1px solid var(--line);color:var(--text);
+    border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}
+  button:hover{border-color:#3d444d;background:#262c35}
+  main{padding:18px 20px 40px;max-width:1500px;margin:0 auto}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:16px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:11px 13px}
+  .card .k{color:var(--dim);font-size:10.5px;text-transform:uppercase;letter-spacing:.6px}
+  .card .v{font-size:21px;font-weight:600;margin-top:3px;font-variant-numeric:tabular-nums}
+  .card .s{color:var(--dim);font-size:11px;margin-top:2px}
+  .cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:14px;margin-bottom:16px}
+  section{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+  section h2{font-size:11px;text-transform:uppercase;letter-spacing:.8px;color:var(--dim);
+    margin:0;padding:10px 13px;border-bottom:1px solid var(--line);background:var(--panel2);font-weight:600}
+  .body{padding:12px 13px}
+  .row{display:flex;justify-content:space-between;gap:12px;padding:4px 0;border-bottom:1px dashed #21262d}
+  .row:last-child{border-bottom:0}
+  .row .l{color:var(--dim)}
+  .row .r{font-variant-numeric:tabular-nums;text-align:right}
+  .bar{height:9px;border-radius:999px;background:#21262d;overflow:hidden;display:flex;margin:8px 0 6px}
+  .bar i{display:block;height:100%}
+  .bar .live{background:var(--pool)}
+  .bar .bench{background:var(--bench)}
+  table{width:100%;border-collapse:collapse;font-size:12px}
+  th,td{padding:6px 9px;text-align:right;border-bottom:1px solid #21262d;font-variant-numeric:tabular-nums}
+  th{color:var(--dim);font-weight:600;font-size:10.5px;text-transform:uppercase;letter-spacing:.5px}
+  th:first-child,td:first-child{text-align:left}
+  tbody tr:hover{background:#1b2129}
+  .tag{display:inline-block;padding:1px 7px;border-radius:999px;font-size:10.5px;border:1px solid var(--line)}
+  .tag.ok{color:var(--ok);border-color:#1f6f34}
+  .tag.bad{color:var(--bad);border-color:#6e2a2a}
+  .tag.warn{color:var(--warn);border-color:#6b5320}
+  .muted{color:var(--dim)}
+  .err{color:var(--bad)}
+  .hint{color:var(--dim);font-size:11.5px;margin-top:8px}
+  .scroll{max-height:280px;overflow:auto}
+  footer{color:var(--dim);font-size:11px;padding:0 20px 24px;max-width:1500px;margin:0 auto}
+</style>
+</head>
+<body>
+<header>
+  <h1>reddit-karma-api</h1>
+  <span id="status" class="pill">connecting…</span>
+  <span id="uptime" class="pill">—</span>
+  <span id="poolpill" class="pill">pool —</span>
+  <span class="grow"></span>
+  <div class="keybox">
+    <input id="key" type="password" placeholder="x-api-key" autocomplete="off">
+    <button id="save">Save</button>
+    <button id="refresh">Refresh</button>
+    <span id="auto" class="pill ok">auto 10s</span>
+  </div>
+</header>
+
+<main>
+  <div class="cards" id="cards"></div>
+
+  <div class="cols">
+    <section>
+      <h2>Cookie pool</h2>
+      <div class="body" id="pool"></div>
+    </section>
+    <section>
+      <h2>Runtime</h2>
+      <div class="body" id="runtime"></div>
+    </section>
+  </div>
+
+  <section style="margin-bottom:16px">
+    <h2>Sheet sync — last run (from outpost)</h2>
+    <div class="body" id="sheetsync"></div>
+  </section>
+
+  <div class="cols">
+    <section>
+      <h2>Today (UTC)</h2>
+      <div class="body" id="today"></div>
+    </section>
+    <section>
+      <h2>Daily history</h2>
+      <div class="body scroll" id="history"></div>
+    </section>
+  </div>
+</main>
+
+<footer id="foot">counters reset on deploy — they describe this build, not all time.</footer>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const STORE = 'karma_dashboard_key';
+let autoTimer = null, autoOn = true;
+
+function key(){ return $('key').value.trim(); }
+$('key').value = localStorage.getItem(STORE) || '';
+$('save').onclick = () => { localStorage.setItem(STORE, key()); fetchStats(); };
+
+function n(v){
+  if (v === null || v === undefined) return '—';
+  return Number(v).toLocaleString('en-US');
+}
+function ms(v){
+  if (v === null || v === undefined) return '—';
+  const s = Math.floor(v);
+  const d = Math.floor(s/86400), h = Math.floor(s%86400/3600), m = Math.floor(s%3600/60);
+  if (d) return d+'d '+h+'h';
+  if (h) return h+'h '+m+'m';
+  return m+'m '+(s%60)+'s';
+}
+function ago(ts){
+  if (!ts) return 'never';
+  const s = Math.max(0, Math.floor(Date.now()/1000) - ts);
+  return s < 60 ? s+'s ago' : s < 3600 ? Math.floor(s/60)+'m ago' : s < 86400 ? Math.floor(s/3600)+'h ago' : Math.floor(s/86400)+'d ago';
+}
+function iso(ts){ return ts ? new Date(ts*1000).toISOString().replace('T',' ').replace('.000Z','Z') : '—'; }
+function pct(v){ return v === null || v === undefined ? '—' : v + '%'; }
+function row(l, r){ return `<div class="row"><span class="l">${l}</span><span class="r">${r}</span></div>`; }
+function card(k, v, s){ return `<div class="card"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s||''}</div></div>`; }
+
+async function fetchStats(){
+  const k = key();
+  if (!k) { $('status').textContent = 'enter x-api-key'; $('status').className = 'pill warn'; return; }
+  try {
+    const res = await fetch('/api/external/stats', { headers: { 'x-api-key': k } });
+    if (res.status === 401) { $('status').textContent = 'key rejected'; $('status').className = 'pill bad'; return; }
+    const d = await res.json();
+    render(d);
+  } catch (e) {
+    $('status').textContent = 'fetch failed';
+    $('status').className = 'pill bad';
+  }
+}
+
+function render(d){
+  const m = d.metrics || {}, p = d.pool || {}, t = m.today || {};
+  const thr = d.throttle || {};
+
+  $('status').textContent = d.status;
+  $('status').className = 'pill ' + (d.status === 'ok' ? 'ok' : 'bad');
+  $('uptime').textContent = 'up ' + ms(d.service.uptime_secs);
+  $('poolpill').textContent = `pool ${n(p.pool_live)}/${n(p.pool_size)}`;
+  $('poolpill').className = 'pill ' + (p.pool_live > 0 ? 'ok' : 'bad');
+
+  $('cards').innerHTML = [
+    card('accounts today', n(t.accounts), `${n(t.batches)} batches`),
+    card('success today', pct(t.accounts ? (t.ok/t.accounts*100).toFixed(2) : null), `${n(t.ok)} live profiles`),
+    card('banned today', n(t.banned), 'chips written'),
+    card('deleted today', n(t.deleted), '404 names'),
+    card('failed today', n(t.failed), t.failed ? 'retry next pass' : 'clean'),
+    card('avg latency', m.avg_latency_ms != null ? m.avg_latency_ms + ' ms' : '—', 'per batch'),
+    card('all-time accounts', n(m.accounts_requested), `${n(m.batches)} batches`),
+    card('throttle', thr.active ? 'ACTIVE' : 'clear', thr.active ? 'until ' + iso(thr.until) : 'no 429 latch'),
+  ].join('');
+
+  const live = p.pool_live || 0, bench = p.pool_benched || 0, total = Math.max(1, p.pool_size || 1);
+  $('pool').innerHTML = `
+    <div class="bar"><i class="live" style="width:${(live/total*100).toFixed(1)}%"></i><i class="bench" style="width:${(bench/total*100).toFixed(1)}%"></i></div>
+    ${row('live sessions', `<b style="color:var(--ok)">${n(live)}</b>`)}
+    ${row('benched / retired', `<b style="color:var(--warn)">${n(bench)}</b> <span class="muted">(${n(p.pool_retired)} retired)</span>`)}
+    ${row('pool size', n(p.pool_size))}
+    ${row('loaded', ago(p.pool_loaded_at) + ' <span class="muted">' + (p.pool_source || '') + '</span>')}
+    ${row('bench events this build', n(m.pool_bench_events))}
+    ${row('retire events this build', n(m.pool_retire_events))}
+    ${row('batch size / concurrency', `${n((d.karma||{}).batch_max)} / ${n((d.karma||{}).batch_concurrency)}`)}
+  `;
+
+  const sx = d.session || {}, px = d.proxies || {};
+  $('runtime').innerHTML = `
+    ${row('service', `${d.service.name} <span class="muted">started ${ago(d.service.started_at)}</span>`)}
+    ${row('session (pool included)', sx.authenticated ? '<span class="tag ok">authenticated</span>' : '<span class="tag bad">anonymous</span>')}
+    ${row('legacy single cookie', sx.legacy_authenticated ? '<span class="tag ok">ok</span>' : '<span class="tag warn">expired (ignored)</span>')}
+    ${row('proxies', px.enabled ? `<b>${n(px.reachable)}/${n(px.total)} reachable</b>` : '<span class="muted">disabled — pool only</span>')}
+    ${row('provider error', px.provider_error ? `<span class="err">${px.provider_error}</span>` : '<span class="muted">none</span>')}
+    ${row('api key gate', (d.karma||{}).gated ? 'on' : 'off')}
+    ${row('unauthorized calls', n(m.unauthorized_calls))}
+    ${row('last batch', `${ago(m.last_batch_at)} · ${n(m.last_batch_accounts)} accounts · ${n(m.last_batch_ms)} ms`)}
+  `;
+
+  renderSheet(d.sheet_sync);
+  renderToday(m, t);
+
+  $('history').innerHTML = (m.days && m.days.length)
+    ? `<table><thead><tr><th>day</th><th>batches</th><th>accounts</th><th>ok</th><th>banned</th><th>deleted</th><th>failed</th><th>success</th></tr></thead><tbody>` +
+      m.days.map(x => `<tr><td>${x.day}</td><td>${n(x.batches)}</td><td>${n(x.accounts)}</td><td>${n(x.ok)}</td><td>${n(x.banned)}</td><td>${n(x.deleted)}</td><td>${n(x.failed)}</td><td>${pct(x.success_rate)}</td></tr>`).join('') +
+      `</tbody></table>`
+    : '<div class="muted">No batches recorded since this build started.</div>';
+
+  $('foot').textContent = `reddit-karma-api · metrics since ${iso(d.service.started_at)} · counters reset on deploy · `
+    + (new Date().toISOString().replace('T',' ').slice(0,19) + ' UTC');
+}
+
+function renderSheet(s){
+  const el = $('sheetsync');
+  if (!s || s.error && !s.lastRun) {
+    el.innerHTML = `<div class="muted">No sheet-sync read: <span class="err">${(s && s.error) || 'unavailable'}</span></div>`;
+    return;
+  }
+  const r = s.lastRun || {};
+  const tabs = r.tabs || [];
+  el.innerHTML = `
+    <div class="cards" style="margin-bottom:12px">
+      ${card('last sync', r.ok ? '<span class="tag ok">ok</span>' : '<span class="tag bad">failed</span>', ago(Math.floor(new Date(r.finishedAt||0).getTime()/1000)))}
+      ${card('accounts', n(r.uniqueAccounts), `${n(r.tabsProcessed)} t·s tabs`)}
+      ${card('rows updated', n(r.totalUpdated), `${n(r.totalFormulasKept)} formulas kept`)}
+      ${card('banned / deleted', `${n(r.totalBanned)} / ${n(r.totalDeleted)}`, 'chips')}
+      ${card('unreachable', n(r.totalUnreachable), 'left untouched')}
+      ${card('duration', ((r.durationMs||0)/1000).toFixed(1) + 's', r.apiWarmupOk ? 'warm' : 'cold start')}
+    </div>
+    ${r.providerError ? `<div class="err" style="margin-bottom:8px">providerError: ${r.providerError}</div>` : ''}
+    ${s.stale ? `<div class="warn muted" style="margin-bottom:8px">serving a cached read (${s.cache_age_secs}s old): ${s.error||''}</div>` : ''}
+    <div class="scroll"><table><thead><tr><th>tab</th><th>accounts</th><th>updated</th><th>banned</th><th>deleted</th><th>unreachable</th><th>formulas</th></tr></thead><tbody>
+    ${tabs.map(t => `<tr><td>${t.tab}</td><td>${n(t.accounts)}</td><td>${n(t.updated)}</td><td>${n(t.banned)}</td><td>${n(t.deleted)}</td><td>${n(t.unreachable)}</td><td>${n(t.formulasKept)}</td></tr>`).join('')}
+    </tbody></table></div>
+    <div class="hint">source: outpost <code>/api/admin/karma-sheet/state</code> · cached 60s server-side</div>
+  `;
+}
+
+function renderToday(m, t){
+  const sr = t.accounts ? (t.ok/t.accounts*100).toFixed(2) + '%' : '—';
+  $('today').innerHTML = `
+    ${row('batches', n(t.batches))}
+    ${row('accounts checked', n(t.accounts))}
+    ${row('live profiles', n(t.ok))}
+    ${row('banned found', n(t.banned))}
+    ${row('deleted names', n(t.deleted))}
+    ${row('suspended', n(t.suspended))}
+    ${row('failed', n(t.failed))}
+    ${row('throttled batches', n(t.throttled))}
+    ${row('success rate', sr)}
+  `;
+}
+
+$('refresh').onclick = fetchStats;
+$('auto').onclick = () => {
+  autoOn = !autoOn;
+  $('auto').textContent = autoOn ? 'auto 10s' : 'auto off';
+  $('auto').className = 'pill ' + (autoOn ? 'ok' : 'warn');
+  if (autoOn) { autoTimer = setInterval(fetchStats, 10000); } else { clearInterval(autoTimer); }
+};
+
+fetchStats();
+autoTimer = setInterval(fetchStats, 10000);
+</script>
+</body>
+</html>

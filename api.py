@@ -157,6 +157,289 @@ def _unauthorized() -> Response:
     )
 
 
+# -----------------------------------------------------------------------
+# Dashboard metrics — what this deployment has actually done.
+#
+# Counters live in memory, so they reset on every deploy and describe "since
+# this build started". The sheet-sync panel comes from outpost and survives
+# restarts. Two honest clocks beat one number that lies about its window.
+# -----------------------------------------------------------------------
+_STARTED_AT = time.time()
+SERVICE_NAME = os.environ.get("KARMA_SERVICE_NAME", "reddit-karma-api").strip()
+METRICS: Dict[str, Any] = {
+    "batches": 0,
+    "accounts_requested": 0,
+    "accounts_ok": 0,
+    "accounts_missing": 0,
+    "accounts_deleted": 0,
+    "accounts_banned": 0,
+    "accounts_suspended": 0,
+    "accounts_failed": 0,
+    "throttled_batches": 0,
+    "unauthorized_calls": 0,
+    "latency_ms_total": 0,
+    "latency_samples": 0,
+    "pool_bench_events": 0,
+    "pool_retire_events": 0,
+    "last_batch_at": None,
+    "last_batch_accounts": 0,
+    "last_batch_ms": 0,
+    "last_batch_ok": 0,
+    "last_batch_failed": 0,
+    "last_provider_error": None,
+    "days": {},
+}
+
+
+def _utc_day(ts: Optional[float] = None) -> str:
+    return datetime.datetime.fromtimestamp(
+        ts or time.time(), datetime.timezone.utc
+    ).strftime("%Y-%m-%d")
+
+
+def _day_bucket(day: Optional[str] = None) -> Dict[str, Any]:
+    """Per-day counters, pruned to a rolling 90 days (older buckets are noise)."""
+    key = day or _utc_day()
+    bucket = METRICS["days"].get(key)
+    if bucket is None:
+        bucket = {
+            "batches": 0,
+            "accounts": 0,
+            "ok": 0,
+            "missing": 0,
+            "deleted": 0,
+            "banned": 0,
+            "suspended": 0,
+            "failed": 0,
+            "throttled": 0,
+            "latency_ms_total": 0,
+            "latency_samples": 0,
+        }
+        METRICS["days"][key] = bucket
+        for old in sorted(METRICS["days"])[: max(0, len(METRICS["days"]) - 90)]:
+            METRICS["days"].pop(old, None)
+    return bucket
+
+
+def record_batch(
+    results: Dict[str, Any],
+    elapsed_ms: int,
+    throttled: bool,
+    provider_error: Optional[str],
+) -> None:
+    """Fold one finished batch into the all-time and per-day counters.
+
+    Classification mirrors what the sheet sync does: a 200 with a username is
+    a live account, `status: deleted` (or a "not found" message) is a name that
+    no longer resolves, and anything else is a failure the caller must not
+    read as "banned".
+    """
+    day = _day_bucket()
+    METRICS["batches"] += 1
+    day["batches"] += 1
+    METRICS["latency_ms_total"] += elapsed_ms
+    METRICS["latency_samples"] += 1
+    day["latency_ms_total"] += elapsed_ms
+    day["latency_samples"] += 1
+    if throttled:
+        METRICS["throttled_batches"] += 1
+        day["throttled"] += 1
+    if provider_error:
+        METRICS["last_provider_error"] = provider_error
+
+    ok = missing = deleted = banned = suspended = failed = 0
+    for _name, body in (results or {}).items():
+        body = body or {}
+        data = body.get("data") or {}
+        status = str(data.get("status") or "").lower()
+        if body.get("success") and data.get("username"):
+            ok += 1
+            if status == "banned":
+                banned += 1
+            elif status == "suspended":
+                suspended += 1
+        elif status == "deleted":
+            missing += 1
+            deleted += 1
+        elif status == "banned":
+            # A 404 settled as a ban is still an unresolved live profile.
+            missing += 1
+            banned += 1
+        elif "not found" in str(body.get("message") or "").lower():
+            missing += 1
+        else:
+            failed += 1
+
+    METRICS["accounts_requested"] += len(results or {})
+    day["accounts"] += len(results or {})
+    METRICS["accounts_ok"] += ok
+    day["ok"] += ok
+    METRICS["accounts_missing"] += missing
+    day["missing"] += missing
+    METRICS["accounts_deleted"] += deleted
+    day["deleted"] += deleted
+    METRICS["accounts_banned"] += banned
+    day["banned"] += banned
+    METRICS["accounts_suspended"] += suspended
+    day["suspended"] += suspended
+    METRICS["accounts_failed"] += failed
+    day["failed"] += failed
+    METRICS["last_batch_at"] = int(time.time())
+    METRICS["last_batch_accounts"] = len(results or {})
+    METRICS["last_batch_ms"] = elapsed_ms
+    METRICS["last_batch_ok"] = ok
+    METRICS["last_batch_failed"] = failed
+
+
+def _rate(part: int, total: int) -> Optional[float]:
+    return round(part / total * 100, 2) if total else None
+
+
+def _metrics_snapshot() -> Dict[str, Any]:
+    days = []
+    for key in sorted(METRICS["days"], reverse=True):
+        b = METRICS["days"][key]
+        days.append({
+            "day": key,
+            **{k: v for k, v in b.items() if k not in ("latency_ms_total", "latency_samples")},
+            "success_rate": _rate(b["ok"], b["accounts"]),
+            "avg_latency_ms": int(b["latency_ms_total"] / b["latency_samples"]) if b["latency_samples"] else None,
+        })
+    return {
+        "batches": METRICS["batches"],
+        "accounts_requested": METRICS["accounts_requested"],
+        "accounts_ok": METRICS["accounts_ok"],
+        "accounts_missing": METRICS["accounts_missing"],
+        "accounts_deleted": METRICS["accounts_deleted"],
+        "accounts_banned": METRICS["accounts_banned"],
+        "accounts_suspended": METRICS["accounts_suspended"],
+        "accounts_failed": METRICS["accounts_failed"],
+        "throttled_batches": METRICS["throttled_batches"],
+        "unauthorized_calls": METRICS["unauthorized_calls"],
+        "success_rate": _rate(METRICS["accounts_ok"], METRICS["accounts_requested"]),
+        "avg_latency_ms": int(METRICS["latency_ms_total"] / METRICS["latency_samples"]) if METRICS["latency_samples"] else None,
+        "pool_bench_events": METRICS["pool_bench_events"],
+        "pool_retire_events": METRICS["pool_retire_events"],
+        "last_batch_at": METRICS["last_batch_at"],
+        "last_batch_accounts": METRICS["last_batch_accounts"],
+        "last_batch_ms": METRICS["last_batch_ms"],
+        "last_batch_ok": METRICS["last_batch_ok"],
+        "last_batch_failed": METRICS["last_batch_failed"],
+        "last_provider_error": METRICS["last_provider_error"],
+        "today": _day_bucket(_utc_day()),
+        "days": days,
+    }
+
+
+# The sheet-sync panel is read from outpost server-side: the dashboard never
+# holds outpost's key, and a browser cannot call outpost cross-origin anyway.
+SHEET_STATE_URL = os.environ.get(
+    "KARMA_SHEET_STATE_URL",
+    "https://outpost-api-l9bm.onrender.com/api/admin/karma-sheet/state",
+).strip()
+SHEET_STATE_KEY = os.environ.get("KARMA_SHEET_STATE_KEY", "").strip()
+_SHEET_STATE_CACHE: Dict[str, Any] = {"at": 0.0, "data": None, "error": None}
+
+
+async def fetch_sheet_state(force: bool = False) -> Dict[str, Any]:
+    """Outpost's last sheet-sync summary, cached for a minute.
+
+    Best-effort by design: a sleeping outpost instance must not blank the
+    dashboard, so the last good read is served with its age.
+    """
+    if not SHEET_STATE_URL:
+        return {"error": "KARMA_SHEET_STATE_URL not configured"}
+    age = time.time() - float(_SHEET_STATE_CACHE.get("at") or 0)
+    if not force and _SHEET_STATE_CACHE.get("data") is not None and age < 60:
+        return {**_SHEET_STATE_CACHE["data"], "cache_age_secs": int(age)}
+    headers = {"Accept": "application/json"}
+    if SHEET_STATE_KEY:
+        headers["x-api-key"] = SHEET_STATE_KEY
+    try:
+        async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
+            resp = await session.get(SHEET_STATE_URL, headers=headers, timeout=25)
+        if resp.status_code != 200:
+            raise RuntimeError(f"HTTP {resp.status_code}")
+        data = json.loads(resp.text or "{}")
+        _SHEET_STATE_CACHE.update({"at": time.time(), "data": data, "error": None})
+        return {**data, "cache_age_secs": 0}
+    except Exception as e:
+        _SHEET_STATE_CACHE["error"] = f"{type(e).__name__}: {e}"
+        if _SHEET_STATE_CACHE.get("data") is not None:
+            return {
+                **_SHEET_STATE_CACHE["data"],
+                "cache_age_secs": int(age),
+                "stale": True,
+                "error": _SHEET_STATE_CACHE["error"],
+            }
+        return {"error": _SHEET_STATE_CACHE["error"]}
+
+
+@app.get("/api/external/stats")
+async def stats_endpoint(request: Request):
+    """Everything the dashboard renders, in one key-gated response."""
+    if not _key_ok(request):
+        METRICS["unauthorized_calls"] += 1
+        return _unauthorized()
+    pool = COOKIE_POOL.stats()
+    now = time.time()
+    retired = sum(
+        1 for e in COOKIE_POOL.entries
+        if float(e.get("cooldown_until") or 0) - now > 3600
+    )
+    probe = PROXY_PROBE_CACHE
+    sheet = await fetch_sheet_state()
+    return Response(
+        content=json.dumps({
+            "service": {
+                "name": SERVICE_NAME,
+                "started_at": int(_STARTED_AT),
+                "uptime_secs": int(now - _STARTED_AT),
+                "now": int(now),
+            },
+            "status": "ok" if pool["pool_live"] > 0 else "degraded",
+            "pool": {**pool, "pool_retired": retired},
+            "karma": {
+                "gated": bool(KARMA_API_KEY),
+                "batch_max": KARMA_BATCH_MAX,
+                "batch_concurrency": KARMA_BATCH_CONCURRENCY,
+                "primary": str(os.environ.get("COOKIE_POOL_PRIMARY", "true")).lower() == "true",
+                "gap_ms": int(float(os.environ.get("COOKIE_POOL_GAP_MS", "60"))),
+            },
+            "proxies": {
+                "enabled": _PROXY_ENABLED,
+                "total": len(PROXIES),
+                "reachable": probe["reachable"] if probe["at"] else None,
+                "probed_at": int(probe["at"]) if probe["at"] else None,
+                "provider_error": _provider_error_active(),
+            },
+            "session": {
+                "authenticated": bool(_SESSION_STATE.get("authenticated")) or pool["pool_live"] > 0,
+                "legacy_authenticated": bool(_SESSION_STATE.get("authenticated")),
+                "detail": _SESSION_STATE.get("detail"),
+            },
+            "throttle": {
+                "active": reddit_throttled(),
+                "until": int(_REDDIT_429_UNTIL) or None,
+            },
+            "metrics": _metrics_snapshot(),
+            "sheet_sync": sheet,
+        }),
+        status_code=200,
+        media_type="application/json",
+    )
+
+
+@app.get("/dashboard")
+async def dashboard_page():
+    """The operator dashboard: one HTML file, no build step, same origin as the API."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.html")
+    if not os.path.exists(path):
+        return Response(content="dashboard.html missing from the image", status_code=500, media_type="text/plain")
+    with open(path, "r", encoding="utf-8") as fh:
+        return Response(content=fh.read(), media_type="text/html")
+
+
 def get_from_cache(cache: dict, key: str) -> Optional[Any]:
     if key in cache:
         val, expiry = cache[key]
@@ -3311,7 +3594,9 @@ async def batch_karma_endpoint(payload: BatchKarmaRequest, request: Request):
     concurrency are env-tunable so the dedicated karma deployment can be sized
     independently of the main OSINT service.
     """
+    started = time.time()
     if not _key_ok(request):
+        METRICS["unauthorized_calls"] += 1
         return _unauthorized()
     raw_list = [u.strip() for u in (payload.usernames or []) if u and u.strip()]
     if not raw_list:
@@ -3345,6 +3630,12 @@ async def batch_karma_endpoint(payload: BatchKarmaRequest, request: Request):
 
     pairs = await asyncio.gather(*(_one(u) for u in unique_inputs))
     provider = _provider_error_active()
+    record_batch(
+        dict(pairs),
+        int((time.time() - started) * 1000),
+        reddit_throttled(),
+        provider["reason"] if provider else None,
+    )
     return Response(
         content=json.dumps({
             "success": True,
