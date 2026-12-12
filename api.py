@@ -3582,20 +3582,25 @@ async def debug_fetch(request: Request):
                 status_code=200, media_type="application/json",
             )
     text = resp.text or ""
-    return Response(
-        content=json.dumps({
-            "success": True,
-            "url": url,
-            "final_url": str(resp.url),
-            "status": resp.status_code,
-            "bytes": len(text),
-            "ms": int((time.time() - started) * 1000),
-            "has_karma_class": 'class="karma"' in text,
-            "has_karma_testid": 'data-testid="karma-number"' in text,
-            "snippet": re.sub(r"\s+", " ", text[:220]),
-        }),
-        status_code=200, media_type="application/json",
-    )
+    # full=1 returns the body (capped) so a parser can be tested against the
+    # exact bytes this host receives instead of guessing from a snippet.
+    want_full = (request.query_params.get("full") or "") in ("1", "true", "yes")
+    body: Dict[str, Any] = {
+        "success": True,
+        "url": url,
+        "final_url": str(resp.url),
+        "status": resp.status_code,
+        "bytes": len(text),
+        "ms": int((time.time() - started) * 1000),
+        "has_karma_class": 'class="karma"' in text,
+        "has_karma_testid": 'data-testid="karma-number"' in text,
+        "snippet": re.sub(r"\s+", " ", text[:220]),
+    }
+    if want_full:
+        cap = int(os.environ.get("DEBUG_FETCH_MAX_BYTES", "60000"))
+        body["body"] = text[:cap]
+        body["truncated"] = len(text) > cap
+    return Response(content=json.dumps(body), status_code=200, media_type="application/json")
 
 
 @app.get("/health")
