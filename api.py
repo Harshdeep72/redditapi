@@ -3560,17 +3560,27 @@ async def debug_fetch(request: Request):
         "User-Agent": _PROFILE_UA,
         "Referer": "https://www.reddit.com/",
     }
-    if use_cookie and get_raw_reddit_cookie():
-        headers["Cookie"] = format_reddit_cookie()
     started = time.time()
-    try:
-        async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
-            resp = await session.get(url, headers=headers, timeout=25, allow_redirects=True)
-    except Exception as e:
-        return Response(
-            content=json.dumps({"success": False, "error": f"{type(e).__name__}: {e}"}),
-            status_code=200, media_type="application/json",
-        )
+    resp = None
+    if use_cookie:
+        # Same session the checks use, so a forensic read answers the question
+        # "what does the verification path get", not "what does the dead legacy
+        # cookie get".
+        try:
+            resp = await pool_fetch(url, accept=headers["Accept"], timeout=25)
+        except Exception as e:
+            print(f"[DEBUG_FETCH] pool failed: {type(e).__name__}: {e}")
+    if resp is None:
+        if use_cookie and get_raw_reddit_cookie():
+            headers["Cookie"] = format_reddit_cookie()
+        try:
+            async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
+                resp = await session.get(url, headers=headers, timeout=25, allow_redirects=True)
+        except Exception as e:
+            return Response(
+                content=json.dumps({"success": False, "error": f"{type(e).__name__}: {e}"}),
+                status_code=200, media_type="application/json",
+            )
     text = resp.text or ""
     return Response(
         content=json.dumps({
