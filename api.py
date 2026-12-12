@@ -3957,6 +3957,179 @@ async def cookie_audit_endpoint(payload: CookieAuditRequest, request: Request):
     )
 
 
+class SubCommentsRequest(BaseModel):
+    sub: str
+    ids: List[str] = []
+    sort: str = "top"
+
+
+def _comment_authors(node: Any, out: Dict[str, int], depth_left: int) -> None:
+    """Walk a comment tree and tally authors.
+
+    `replies` is either an empty string, a listing Thing, or missing entirely —
+    which is why this cannot just index into a list. Tallying instead of
+    collecting a set keeps the count useful: someone who replied five times in a
+    thread is a stronger participant than a one-off, and the same information
+    collapses to a set at the caller when only membership matters.
+    """
+    if depth_left <= 0 or not isinstance(node, dict):
+        return
+    data = node.get("data") or {}
+    author = data.get("author")
+    if isinstance(author, str) and author and author not in ("[deleted]", "AutoModerator"):
+        out[author] = out.get(author, 0) + 1
+    for child in data.get("children") or []:
+        _comment_authors(child, out, depth_left - 1)
+    replies = data.get("replies")
+    if isinstance(replies, dict):
+        for child in (replies.get("data") or {}).get("children") or []:
+            _comment_authors(child, out, depth_left - 1)
+
+
+@app.get("/api/external/admin/sub/list")
+async def sub_list_endpoint(request: Request):
+    """One listing page of a subreddit: post ids, authors, and the next cursor.
+
+    Reddit publishes no member or joiner list for a subreddit — /about.json has
+    subscriber_count, not subscribers. The only readable population is the set of
+    accounts that actually posted or commented, so harvesting starts on the
+    listings and then walks each post's comment tree.
+
+    One page per call on purpose: a Vercel function will time out long before a
+    whole subreddit crawl finishes, so pagination belongs to the caller.
+    """
+    if not _key_ok(request):
+        return _unauthorized()
+    sub = (request.query_params.get("sub") or "").strip().removeprefix("r/")
+    if not sub or not sub.replace("_", "").replace("-", "").isalnum():
+        return Response(
+            content=json.dumps({"success": False, "message": "valid sub name required"}),
+            status_code=400, media_type="application/json",
+        )
+    sort = (request.query_params.get("sort") or "new").strip()
+    if sort not in ("new", "hot", "top", "controversial", "rising"):
+        sort = "new"
+    window = (request.query_params.get("t") or "").strip()
+    after = (request.query_params.get("after") or "").strip()
+    limit = max(1, min(100, int(request.query_params.get("limit") or 100)))
+
+    url = f"https://www.reddit.com/r/{sub}/{sort}.json?limit={limit}&raw_json=1"
+    if window and sort in ("top", "controversial"):
+        url += f"&t={window}"
+    if after:
+        url += f"&after={after}"
+
+    started = time.time()
+    resp = await pool_fetch(url, timeout=25)
+    if resp is None:
+        return Response(
+            content=json.dumps({"success": False, "error": "pool fetch returned nothing"}),
+            status_code=200, media_type="application/json",
+        )
+    if resp.status_code != 200:
+        return Response(
+            content=json.dumps({
+                "success": False, "status": resp.status_code,
+                "error": f"HTTP {resp.status_code}",
+            }),
+            status_code=200, media_type="application/json",
+        )
+    try:
+        payload = resp.json() or {}
+    except Exception:
+        return Response(
+            content=json.dumps({"success": False, "error": "listing was not JSON"}),
+            status_code=200, media_type="application/json",
+        )
+    page = payload.get("data") or {}
+    posts = []
+    for child in page.get("children") or []:
+        d = child.get("data") or {}
+        posts.append({
+            "id": d.get("id"),
+            "author": d.get("author"),
+            "title": (d.get("title") or "")[:160],
+            "score": d.get("score"),
+            "num_comments": d.get("num_comments"),
+            "created_utc": d.get("created_utc"),
+            "permalink": d.get("permalink"),
+        })
+    return Response(
+        content=json.dumps({
+            "success": True,
+            "sub": sub,
+            "sort": sort,
+            "t": window or None,
+            "count": len(posts),
+            "after": page.get("after"),
+            "ms": int((time.time() - started) * 1000),
+            "posts": posts,
+        }),
+        status_code=200, media_type="application/json",
+    )
+
+
+@app.post("/api/external/admin/sub/comments")
+async def sub_comments_endpoint(payload: SubCommentsRequest, request: Request):
+    """Tally comment authors for a batch of posts.
+
+    Each post needs its own request — a comment tree is not a listing and cannot
+    be paged across posts. Twenty ids per call keeps the slowest batch inside the
+    function's window; the caller queues the rest.
+    """
+    if not _key_ok(request):
+        return _unauthorized()
+    sub = (payload.sub or "").strip().removeprefix("r/")
+    ids = [i.strip() for i in (payload.ids or []) if i and i.strip().isalnum()][:20]
+    if not sub or not ids:
+        return Response(
+            content=json.dumps({"success": False, "message": "sub and ids are required"}),
+            status_code=400, media_type="application/json",
+        )
+    sort = payload.sort if payload.sort in ("top", "new", "controversial", "old", "qa") else "top"
+
+    async def _one(post_id: str) -> Dict[str, Any]:
+        url = (
+            f"https://www.reddit.com/r/{sub}/comments/{post_id}.json"
+            f"?limit=500&depth=10&sort={sort}&raw_json=1"
+        )
+        resp = await pool_fetch(url, timeout=25)
+        if resp is None:
+            return {"id": post_id, "error": "pool fetch returned nothing", "authors": {}}
+        if resp.status_code != 200:
+            return {"id": post_id, "error": f"HTTP {resp.status_code}", "authors": {}}
+        try:
+            tree = resp.json() or []
+        except Exception:
+            return {"id": post_id, "error": "comments were not JSON", "authors": {}}
+        authors: Dict[str, int] = {}
+        # tree[0] is the post itself (t3), tree[1] is the comment listing.
+        if isinstance(tree, list) and len(tree) > 1:
+            listing = (tree[1] or {}).get("data") or {}
+            for child in listing.get("children") or []:
+                _comment_authors(child, authors, 10)
+        return {"id": post_id, "authors": authors, "count": len(authors)}
+
+    started = time.time()
+    results = await asyncio.gather(*[_one(pid) for pid in ids])
+    merged: Dict[str, int] = {}
+    for r in results:
+        for name, n in (r.get("authors") or {}).items():
+            merged[name] = merged.get(name, 0) + n
+    return Response(
+        content=json.dumps({
+            "success": True,
+            "sub": sub,
+            "posts": len(ids),
+            "commenters": len(merged),
+            "ms": int((time.time() - started) * 1000),
+            "authors": merged,
+            "errors": [r for r in results if r.get("error")],
+        }),
+        status_code=200, media_type="application/json",
+    )
+
+
 @app.post("/api/external/admin/set-cookie-pool")
 async def set_cookie_pool_endpoint(payload: SetCookiePoolRequest, request: Request):
     """Replace the session pool from the caller.
