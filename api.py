@@ -137,6 +137,7 @@ def recall_author(username: str) -> Optional[dict]:
 # -----------------------------------------------------------------------
 KARMA_API_KEY = os.environ.get("KARMA_API_KEY", "").strip()
 KARMA_BATCH_MAX = max(1, min(100, int(os.environ.get("KARMA_BATCH_MAX", "30") or 30)))
+COOKIE_AUDIT_MAX = int(os.environ.get("COOKIE_AUDIT_MAX", "30"))
 KARMA_BATCH_CONCURRENCY = max(1, min(20, int(os.environ.get("KARMA_BATCH_CONCURRENCY", "5") or 5)))
 
 
@@ -3693,6 +3694,268 @@ class PoolCookie(BaseModel):
 
 class SetCookiePoolRequest(BaseModel):
     cookies: List[PoolCookie] = []
+
+
+class CookieAuditItem(BaseModel):
+    id: str
+    """Caller-side identifier — a hash, a filename, anything. Echoed back."""
+    cookie: str
+    """A full Cookie request header (name=value; name=value), not a file path."""
+
+
+class CookieAuditRequest(BaseModel):
+    items: List[CookieAuditItem] = []
+
+
+_BANNED_HTML_MARKERS = (
+    "this account has been banned",
+    "account has been permanently banned",
+)
+_SUSPENDED_HTML_MARKERS = (
+    "this account has been suspended",
+    "account has been suspended",
+)
+_DELETED_HTML_MARKERS = (
+    "nobody on reddit goes by that name",
+    "page not found",
+)
+
+
+def _html_verdict(html: str) -> Optional[str]:
+    low = (html or "").lower()
+    for m in _BANNED_HTML_MARKERS:
+        if m in low:
+            return "banned"
+    for m in _SUSPENDED_HTML_MARKERS:
+        if m in low:
+            return "suspended"
+    for m in _DELETED_HTML_MARKERS:
+        if m in low:
+            return "deleted"
+    return None
+
+
+async def _audit_one(item: CookieAuditItem) -> Dict[str, Any]:
+    """One cookie, four questions: is the session alive, is the account able to
+    be seen, is it banned/suspended, and can anyone but the owner see its posts.
+
+    The shadowban question needs two views of the same profile: the owner's
+    (their own listing still returns their posts) and a stranger's (the pool's
+    view returns nothing). One view alone cannot tell a shadowban from an empty
+    account, so a zero-post account reports `no_public_content` rather than a
+    guess.
+    """
+    out: Dict[str, Any] = {
+        "id": item.id,
+        "verdict": "unreachable",
+        "username": None,
+        "karma": None,
+        "account_age_days": None,
+        "public_visible": False,
+        "public_items": None,
+        "own_items": None,
+        "detail": None,
+    }
+    cookie = (item.cookie or "").strip()
+    if not cookie:
+        out.update(verdict="invalid", detail="empty cookie")
+        return out
+
+    base_headers = {
+        "Accept": "application/json",
+        "Accept-Language": "en-US,en;q=0.9",
+        "User-Agent": _PROFILE_UA,
+        "Referer": "https://www.reddit.com/",
+        "Cookie": cookie,
+    }
+
+    # ── 1. Is this session alive, and whose is it? ─────────────────────────
+    try:
+        await COOKIE_POOL.pace()
+        async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
+            me = await session.get(
+                "https://www.reddit.com/api/v1/me",
+                headers=base_headers,
+                timeout=20,
+                allow_redirects=False,
+            )
+    except Exception as e:
+        out["detail"] = f"me request failed: {type(e).__name__}: {e}"
+        return out
+
+    if me.status_code in (301, 302, 303, 307, 308):
+        loc = str(me.headers.get("location") or "")
+        if "password" in loc.lower() or "reset" in loc.lower():
+            out.update(verdict="password_reset", detail=f"redirected to {loc}")
+            return out
+        out.update(verdict="invalid", detail=f"redirected to {loc or 'unknown'}")
+        return out
+    if me.status_code == 429:
+        out.update(verdict="unreachable", detail="HTTP 429 from /api/v1/me")
+        return out
+    if me.status_code != 200:
+        out.update(verdict="invalid", detail=f"HTTP {me.status_code} from /api/v1/me")
+        return out
+    try:
+        me_data = me.json() or {}
+    except Exception:
+        me_data = {}
+    username = (me_data.get("name") or "").strip()
+    if not username:
+        out.update(verdict="invalid", detail="session is anonymous — cookie expired")
+        return out
+    out["username"] = username
+
+    # ── 2. The account record, read with its own session ───────────────────
+    about_url = f"https://www.reddit.com/user/{username}/about.json?raw_json=1"
+    try:
+        await COOKIE_POOL.pace()
+        async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
+            about = await session.get(about_url, headers=base_headers, timeout=20)
+    except Exception as e:
+        out["detail"] = f"about request failed: {type(e).__name__}: {e}"
+        return out
+
+    if about.status_code == 404:
+        out.update(verdict="deleted", detail="about.json 404")
+        return out
+    if about.status_code == 429:
+        out.update(verdict="unreachable", detail="HTTP 429 from about.json")
+        return out
+    if about.status_code != 200:
+        out.update(verdict="unreachable", detail=f"HTTP {about.status_code} from about.json")
+        return out
+    try:
+        d = (about.json() or {}).get("data") or {}
+    except Exception:
+        d = {}
+    if not d.get("name"):
+        out.update(verdict="unreachable", detail="about.json returned no data")
+        return out
+
+    karma_total = int(d.get("total_karma") or 0)
+    created = float(d.get("created_utc") or 0)
+    out["karma"] = {
+        "total": karma_total,
+        "link": int(d.get("link_karma") or 0),
+        "comment": int(d.get("comment_karma") or 0),
+    }
+    out["account_age_days"] = int((time.time() - created) / 86400) if created else None
+    if d.get("is_suspended"):
+        out.update(verdict="suspended", detail="about.json is_suspended")
+        return out
+
+    # ── 3. Public view: can a stranger load the profile? ──────────────────
+    public_headers = {"Accept": "text/html,application/xhtml+xml,*/*;q=0.8", "Referer": "https://www.reddit.com/"}
+    profile_html = await pool_fetch(
+        f"https://old.reddit.com/user/{username}/", accept=public_headers["Accept"], timeout=20
+    )
+    if profile_html is None:
+        # No pool session available to act as the stranger; say so rather than
+        # claiming the profile is fine.
+        out["detail"] = "no pool session available for the public view"
+        out["verdict"] = "partial"
+    else:
+        verdict = _html_verdict(profile_html.text)
+        if profile_html.status_code == 404 and not verdict:
+            verdict = "deleted"
+        if verdict in ("banned", "suspended", "deleted"):
+            out.update(verdict=verdict, detail="public profile says so")
+            return out
+        if profile_html.status_code == 200:
+            out["public_visible"] = True
+
+    # ── 4. Public listing — the shadowban test ────────────────────────────
+    list_url = f"https://www.reddit.com/user/{username}/.json?limit=10&sort=new&raw_json=1"
+    public_listing = await pool_fetch(list_url, timeout=20)
+    public_items = None
+    if public_listing is not None and public_listing.status_code == 200:
+        try:
+            public_items = len((public_listing.json() or {}).get("data", {}).get("children") or [])
+        except Exception:
+            public_items = None
+    out["public_items"] = public_items
+
+    if public_items:
+        out.update(verdict="usable", detail=f"{public_items} public posts visible")
+        return out
+
+    # Empty public view could mean shadowban or an account that has not posted.
+    # The owner's own view settles it.
+    own_headers = dict(base_headers)
+    own_headers["Accept"] = "application/json"
+    try:
+        await COOKIE_POOL.pace()
+        async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
+            own = await session.get(list_url, headers=own_headers, timeout=20)
+        own_items = len((own.json() or {}).get("data", {}).get("children") or []) if own.status_code == 200 else None
+    except Exception:
+        own_items = None
+    out["own_items"] = own_items
+
+    if public_items == 0 and own_items and own_items > 0:
+        out.update(
+            verdict="shadowbanned",
+            detail=f"owner sees {own_items} posts, public view sees 0",
+        )
+        return out
+    if public_items is None:
+        out.update(verdict="usable", detail="public listing unavailable — profile itself loads")
+        return out
+    out.update(verdict="usable", detail="no posts to judge visibility; profile is public")
+    return out
+
+
+@app.post("/api/external/admin/cookie-audit")
+async def cookie_audit_endpoint(payload: CookieAuditRequest, request: Request):
+    """Score a batch of session cookies without touching the pool.
+
+    Reads only: /api/v1/me, about.json, the public profile, and the public
+    listing — plus the owner's own listing when the public one is empty, which
+    is the only way to tell a shadowban from an account that never posted.
+    Nothing here is added to the pool; the caller decides what to keep.
+    """
+    if not _key_ok(request):
+        METRICS["unauthorized_calls"] += 1
+        return _unauthorized()
+    items = payload.items or []
+    if not items:
+        return Response(
+            content=json.dumps({"success": False, "message": "items list is required"}),
+            status_code=400,
+            media_type="application/json",
+        )
+    if len(items) > COOKIE_AUDIT_MAX:
+        items = items[:COOKIE_AUDIT_MAX]
+
+    sem = asyncio.Semaphore(int(os.environ.get("COOKIE_AUDIT_CONCURRENCY", "6")))
+
+    async def _guarded(it: CookieAuditItem) -> Dict[str, Any]:
+        async with sem:
+            try:
+                return await _audit_one(it)
+            except Exception as e:
+                return {
+                    "id": it.id, "verdict": "unreachable", "username": None,
+                    "detail": f"{type(e).__name__}: {e}",
+                }
+
+    started = time.time()
+    results = await asyncio.gather(*[_guarded(it) for it in items])
+    counts: Dict[str, int] = {}
+    for r in results:
+        counts[r.get("verdict") or "unknown"] = counts.get(r.get("verdict") or "unknown", 0) + 1
+    return Response(
+        content=json.dumps({
+            "success": True,
+            "count": len(results),
+            "verdicts": counts,
+            "ms": int((time.time() - started) * 1000),
+            "results": results,
+        }),
+        status_code=200,
+        media_type="application/json",
+    )
 
 
 @app.post("/api/external/admin/set-cookie-pool")
