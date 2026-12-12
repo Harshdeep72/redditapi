@@ -2062,7 +2062,9 @@ async def check_comment(url: str):
             # Fallback if www returned non-JSON
             try:
                 fetch_url_old = f"https://old.reddit.com/r/{subreddit}/comments/{post_id}/_/{comment_id}.json?raw_json=1&context=3"
-                resp_old = await stealth_fetch(fetch_url_old)
+                resp_old = await pool_fetch(fetch_url_old)
+                if resp_old is None or resp_old.status_code != 200:
+                    resp_old = await stealth_fetch(fetch_url_old)
                 data = resp_old.json()
                 resp = resp_old
             except Exception:
@@ -2084,10 +2086,14 @@ async def check_comment(url: str):
             FALLBACK_STATS["fallback_fired"] += 1
             print(f"[FALLBACK_FIRED] {comment_id} — narrow fetch missed target, retrying wide")
             
-            # Fallback (Wide)
+            # Fallback (Wide). This retry used to go through stealth_fetch, so
+            # with the legacy cookie dead it could never run: a comment deeper
+            # than the narrow window was reported not_found even while live.
             fetch_url_ctx = f"https://www.reddit.com/r/{subreddit}/comments/{post_id}/_/{comment_id}.json?raw_json=1&context=5"
             try:
-                resp2 = await stealth_fetch(fetch_url_ctx)
+                resp2 = await pool_fetch(fetch_url_ctx)
+                if resp2 is None or resp2.status_code != 200:
+                    resp2 = await stealth_fetch(fetch_url_ctx)
                 if resp2.status_code == 200:
                     data2 = resp2.json()
                     comment_data = walk_comment_tree(data2[1]["data"]["children"], comment_id)
