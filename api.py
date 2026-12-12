@@ -4141,6 +4141,9 @@ async def sub_comments_endpoint(payload: SubCommentsRequest, request: Request):
             "commenters": len(merged),
             "ms": int((time.time() - started) * 1000),
             "authors": merged,
+            # Per-post author maps: a merged tally cannot be attributed back to
+            # a post, and the caller may want commenters-of-one-thread only.
+            "maps": {r["id"]: r.get("authors") or {} for r in results if r.get("id")},
             "detail": [
                 {"id": r.get("id"), "seen": r.get("seen"), "more": r.get("more"),
                  "authors": r.get("count"), "error": r.get("error")}
