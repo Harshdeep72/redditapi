@@ -3963,7 +3963,8 @@ class SubCommentsRequest(BaseModel):
     sort: str = "top"
 
 
-def _comment_authors(node: Any, out: Dict[str, int], depth_left: int) -> None:
+def _comment_authors(node: Any, out: Dict[str, int], depth_left: int,
+                     stats: Optional[Dict[str, int]] = None) -> None:
     """Walk a comment tree and tally authors.
 
     `replies` is either an empty string, a listing Thing, or missing entirely —
@@ -3972,18 +3973,24 @@ def _comment_authors(node: Any, out: Dict[str, int], depth_left: int) -> None:
     thread is a stronger participant than a one-off, and the same information
     collapses to a set at the caller when only membership matters.
     """
+    if stats is None:
+        stats = {}
     if depth_left <= 0 or not isinstance(node, dict):
         return
     data = node.get("data") or {}
+    if node.get("kind") == "more":
+        stats["more"] = stats.get("more", 0) + 1
+    if node.get("kind") == "t1":
+        stats["t1"] = stats.get("t1", 0) + 1
     author = data.get("author")
     if isinstance(author, str) and author and author not in ("[deleted]", "AutoModerator"):
         out[author] = out.get(author, 0) + 1
     for child in data.get("children") or []:
-        _comment_authors(child, out, depth_left - 1)
+        _comment_authors(child, out, depth_left - 1, stats)
     replies = data.get("replies")
     if isinstance(replies, dict):
         for child in (replies.get("data") or {}).get("children") or []:
-            _comment_authors(child, out, depth_left - 1)
+            _comment_authors(child, out, depth_left - 1, stats)
 
 
 @app.get("/api/external/admin/sub/list")
@@ -4103,12 +4110,22 @@ async def sub_comments_endpoint(payload: SubCommentsRequest, request: Request):
         except Exception:
             return {"id": post_id, "error": "comments were not JSON", "authors": {}}
         authors: Dict[str, int] = {}
+        stats: Dict[str, int] = {}
         # tree[0] is the post itself (t3), tree[1] is the comment listing.
         if isinstance(tree, list) and len(tree) > 1:
             listing = (tree[1] or {}).get("data") or {}
             for child in listing.get("children") or []:
-                _comment_authors(child, authors, 10)
-        return {"id": post_id, "authors": authors, "count": len(authors)}
+                _comment_authors(child, authors, 10, stats)
+        # seen/more is how the caller knows whether it captured the thread or
+        # hit Reddit's reply cut: `more` nodes are replies this one request
+        # did not expand. Deleted comments also vanish without a `more` node.
+        return {
+            "id": post_id,
+            "authors": authors,
+            "count": len(authors),
+            "seen": stats.get("t1", 0),
+            "more": stats.get("more", 0),
+        }
 
     started = time.time()
     results = await asyncio.gather(*[_one(pid) for pid in ids])
