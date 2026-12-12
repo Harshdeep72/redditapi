@@ -398,6 +398,10 @@ async def stats_endpoint(request: Request):
                 "now": int(now),
             },
             "status": "ok" if pool["pool_live"] > 0 else "degraded",
+            # The search box needs outpost's lookup route; a host deployed
+            # without KARMA_SHEET_* cannot serve it, so the UI hides it rather
+            # than offering a button that can only fail.
+            "sheet_lookup": bool(SEARCH_SHEET_URL),
             "pool": {**pool, "pool_retired": retired},
             "karma": {
                 "gated": bool(KARMA_API_KEY),

@@ -94,7 +94,7 @@
 </header>
 
 <main>
-  <section style="margin-bottom:16px">
+  <section style="margin-bottom:16px" id="searchsec">
     <h2>Account search — sheet vs Reddit</h2>
     <div class="body">
       <div class="search">
@@ -176,6 +176,9 @@ async function fetchStats(){
     const res = await fetch('/api/external/stats', { headers: { 'x-api-key': k } });
     if (res.status === 401) { $('status').textContent = 'key rejected'; $('status').className = 'pill bad'; return; }
     const d = await res.json();
+    // A host without KARMA_SHEET_* cannot answer sheet lookups: hide the box
+    // instead of showing one that can only fail.
+    $('searchsec').style.display = d.sheet_lookup ? '' : 'none';
     render(d);
   } catch (e) {
     $('status').textContent = 'fetch failed';
