@@ -2103,6 +2103,25 @@ async def check_comment(url: str):
                         FALLBACK_STATS["total_miss"] += 1
             except Exception:
                 FALLBACK_STATS["total_miss"] += 1
+
+            # Last look: the whole thread, no context window. `context=N` only
+            # returns the target plus N ancestors, so a comment under a deep
+            # chain misses any fixed window and gets reported not_found — a
+            # rejection on a comment that is perfectly live.
+            if not comment_data:
+                try:
+                    full_url = (
+                        f"https://www.reddit.com/r/{subreddit}/comments/{post_id}.json"
+                        f"?raw_json=1&limit=500&depth=10&sort=top"
+                    )
+                    resp3 = await pool_fetch(full_url)
+                    if resp3 is not None and resp3.status_code == 200:
+                        data3 = resp3.json()
+                        comment_data = walk_comment_tree(data3[1]["data"]["children"], comment_id)
+                        if comment_data:
+                            FALLBACK_STATS["fallback_hit"] += 1
+                except Exception as e:
+                    print(f"[COMMENT] full-thread lookup failed: {type(e).__name__}: {e}")
                 
         if not comment_data:
             result = {
