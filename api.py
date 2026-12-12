@@ -3752,11 +3752,15 @@ async def _audit_one(item: CookieAuditItem) -> Dict[str, Any]:
     """One cookie, four questions: is the session alive, is the account able to
     be seen, is it banned/suspended, and can anyone but the owner see its posts.
 
+    Identity comes from `/user/me/about.json` — NOT `/api/v1/me`, which answers
+    200 with an anonymous feature blob on a cookie session and would mark every
+    live account "expired". One call then carries the name, the suspension flag,
+    the karma and the creation date.
+
     The shadowban question needs two views of the same profile: the owner's
     (their own listing still returns their posts) and a stranger's (the pool's
     view returns nothing). One view alone cannot tell a shadowban from an empty
-    account, so a zero-post account reports `no_public_content` rather than a
-    guess.
+    account, so a zero-post account reports `no_public_content`, not a guess.
     """
     out: Dict[str, Any] = {
         "id": item.id,
@@ -3782,69 +3786,37 @@ async def _audit_one(item: CookieAuditItem) -> Dict[str, Any]:
         "Cookie": cookie,
     }
 
-    # ── 1. Is this session alive, and whose is it? ─────────────────────────
+    # ── 1. Identity, suspension, karma, age — one request ──────────────────
+    me_url = "https://www.reddit.com/user/me/about.json?raw_json=1"
     try:
         await COOKIE_POOL.pace()
         async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
-            me = await session.get(
-                "https://www.reddit.com/api/v1/me",
-                headers=base_headers,
-                timeout=20,
-                allow_redirects=False,
-            )
+            me = await session.get(me_url, headers=base_headers, timeout=20, allow_redirects=True)
     except Exception as e:
-        out["detail"] = f"me request failed: {type(e).__name__}: {e}"
+        out["detail"] = f"identity request failed: {type(e).__name__}: {e}"
         return out
 
-    if me.status_code in (301, 302, 303, 307, 308):
-        loc = str(me.headers.get("location") or "")
-        if "password" in loc.lower() or "reset" in loc.lower():
-            out.update(verdict="password_reset", detail=f"redirected to {loc}")
-            return out
-        out.update(verdict="invalid", detail=f"redirected to {loc or 'unknown'}")
-        return out
     if me.status_code == 429:
-        out.update(verdict="unreachable", detail="HTTP 429 from /api/v1/me")
+        out.update(verdict="unreachable", detail="HTTP 429 on the identity read")
+        return out
+    if me.status_code == 403:
+        out.update(verdict="blocked", detail="HTTP 403 — Reddit refuses this session")
+        return out
+    if me.status_code == 404:
+        out.update(verdict="deleted", detail="identity read 404")
         return out
     if me.status_code != 200:
-        out.update(verdict="invalid", detail=f"HTTP {me.status_code} from /api/v1/me")
+        out.update(verdict="unreachable", detail=f"HTTP {me.status_code} on the identity read")
         return out
     try:
-        me_data = me.json() or {}
-    except Exception:
-        me_data = {}
-    username = (me_data.get("name") or "").strip()
-    if not username:
-        out.update(verdict="invalid", detail="session is anonymous — cookie expired")
-        return out
-    out["username"] = username
-
-    # ── 2. The account record, read with its own session ───────────────────
-    about_url = f"https://www.reddit.com/user/{username}/about.json?raw_json=1"
-    try:
-        await COOKIE_POOL.pace()
-        async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
-            about = await session.get(about_url, headers=base_headers, timeout=20)
-    except Exception as e:
-        out["detail"] = f"about request failed: {type(e).__name__}: {e}"
-        return out
-
-    if about.status_code == 404:
-        out.update(verdict="deleted", detail="about.json 404")
-        return out
-    if about.status_code == 429:
-        out.update(verdict="unreachable", detail="HTTP 429 from about.json")
-        return out
-    if about.status_code != 200:
-        out.update(verdict="unreachable", detail=f"HTTP {about.status_code} from about.json")
-        return out
-    try:
-        d = (about.json() or {}).get("data") or {}
+        d = (me.json() or {}).get("data") or {}
     except Exception:
         d = {}
-    if not d.get("name"):
-        out.update(verdict="unreachable", detail="about.json returned no data")
+    username = (d.get("name") or "").strip()
+    if not username:
+        out.update(verdict="invalid", detail="anonymous session — cookie expired")
         return out
+    out["username"] = username
 
     karma_total = int(d.get("total_karma") or 0)
     created = float(d.get("created_utc") or 0)
@@ -3858,18 +3830,21 @@ async def _audit_one(item: CookieAuditItem) -> Dict[str, Any]:
         out.update(verdict="suspended", detail="about.json is_suspended")
         return out
 
-    # ── 3. Public view: can a stranger load the profile? ──────────────────
-    public_headers = {"Accept": "text/html,application/xhtml+xml,*/*;q=0.8", "Referer": "https://www.reddit.com/"}
+    # ── 2. Public view: can a stranger load the profile at all? ───────────
     profile_html = await pool_fetch(
-        f"https://old.reddit.com/user/{username}/", accept=public_headers["Accept"], timeout=20
+        f"https://old.reddit.com/user/{username}/",
+        accept="text/html,application/xhtml+xml,*/*;q=0.8",
+        timeout=20,
     )
     if profile_html is None:
-        # No pool session available to act as the stranger; say so rather than
-        # claiming the profile is fine.
-        out["detail"] = "no pool session available for the public view"
-        out["verdict"] = "partial"
+        # No pool session to act as the stranger; do not claim the profile is
+        # fine on the strength of the owner's own view alone.
+        out.update(verdict="partial", detail="no pool session available for the public view")
     else:
         verdict = _html_verdict(profile_html.text)
+        if profile_html.status_code == 403 and not verdict:
+            out.update(verdict="blocked", detail="public profile answered 403 to a stranger")
+            return out
         if profile_html.status_code == 404 and not verdict:
             verdict = "deleted"
         if verdict in ("banned", "suspended", "deleted"):
@@ -3878,7 +3853,7 @@ async def _audit_one(item: CookieAuditItem) -> Dict[str, Any]:
         if profile_html.status_code == 200:
             out["public_visible"] = True
 
-    # ── 4. Public listing — the shadowban test ────────────────────────────
+    # ── 3. Public listing — the shadowban test ────────────────────────────
     list_url = f"https://www.reddit.com/user/{username}/.json?limit=10&sort=new&raw_json=1"
     public_listing = await pool_fetch(list_url, timeout=20)
     public_items = None
@@ -3893,10 +3868,9 @@ async def _audit_one(item: CookieAuditItem) -> Dict[str, Any]:
         out.update(verdict="usable", detail=f"{public_items} public posts visible")
         return out
 
-    # Empty public view could mean shadowban or an account that has not posted.
-    # The owner's own view settles it.
+    # Empty public view: shadowban, or an account that has not posted. The
+    # owner's own view settles it — their listing still shows their own posts.
     own_headers = dict(base_headers)
-    own_headers["Accept"] = "application/json"
     try:
         await COOKIE_POOL.pace()
         async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
