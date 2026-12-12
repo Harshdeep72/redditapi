@@ -2475,6 +2475,18 @@ class CookiePool:
         else:
             entry["cooldown_until"] = time.time() + _POOL_COOLDOWN_S
 
+    def bench(self, entry: Dict[str, Any], seconds: Optional[float] = None) -> None:
+        """Cool a cookie without a strike.
+
+        A 429 on a read that is not the caller's own lookup is Reddit pacing,
+        not a dead session. Striking those counts three unlucky reads in a row
+        as a dead cookie and retires it for 30 days — which is how a bulk
+        read-only sweep can quietly shrink the pool by dozens of entries.
+        """
+        until = time.time() + float(seconds if seconds is not None else _POOL_COOLDOWN_S)
+        if until > entry["cooldown_until"]:
+            entry["cooldown_until"] = until
+
     def reward(self, entry: Dict[str, Any]) -> None:
         entry["strikes"] = 0
         entry["cooldown_until"] = 0.0
@@ -2605,10 +2617,10 @@ async def pool_fetch(
             print(f"[POOL] fetch failed for {url}: {type(e).__name__}: {e}")
             continue
         if resp.status_code in (429, 403):
-            COOKIE_POOL.penalise(entry, str(resp.status_code))
+            COOKIE_POOL.bench(entry)
             continue
         if resp.status_code >= 500:
-            COOKIE_POOL.penalise(entry, f"5xx:{resp.status_code}")
+            COOKIE_POOL.bench(entry)
             continue
         COOKIE_POOL.reward(entry)
         return PoolFetchResult(resp.status_code, resp.text, dict(resp.headers or {}), url)
