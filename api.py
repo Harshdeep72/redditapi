@@ -1930,10 +1930,16 @@ async def check_comment(url: str):
         # Initial Fetch (Use www.reddit.com with context=3 to guarantee target comment context)
         fetch_url = f"https://www.reddit.com/r/{subreddit}/comments/{post_id}/_/{comment_id}.json?raw_json=1&context=3"
         resp = None
+        # Pool first. The legacy single cookie is what reports 429 here.
         try:
-            resp = await stealth_fetch(fetch_url)
+            resp = await pool_fetch(fetch_url)
         except Exception as e:
-            print(f"[COMMENT] JSON fetch failed ({e}) — falling back to modern Shreddit web endpoint")
+            print(f"[COMMENT] pool fetch failed ({e})")
+        if resp is None or resp.status_code in BLOCKED_STATUSES:
+            try:
+                resp = await stealth_fetch(fetch_url)
+            except Exception as e:
+                print(f"[COMMENT] JSON fetch failed ({e}) — falling back to modern Shreddit web endpoint")
             
         # If JSON fetch failed or was blocked by Reddit network security (HTTP 403 / 429),
         # use Reddit's official modern Shreddit frontend endpoint which is NOT blocked on datacenter IPs!
@@ -1944,7 +1950,7 @@ async def check_comment(url: str):
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                     "Referer": "https://www.reddit.com/",
-                    "Cookie": format_reddit_cookie()
+                    "Cookie": pool_cookie_or_legacy()
                 }
                 async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
                     s_resp = await session.get(shreddit_url, headers=shreddit_headers, timeout=12)
@@ -2172,10 +2178,16 @@ async def check_post(url: str):
         resp = None
         last_err = None
         try:
-            resp = await stealth_fetch(fetch_url)
+            resp = await pool_fetch(fetch_url)
         except Exception as e:
             last_err = str(e)
-            print(f"[POST] www JSON fetch failed ({e}) — falling back to old.reddit.com HTML")
+            print(f"[POST] pool fetch failed ({e})")
+        if resp is None or resp.status_code in BLOCKED_STATUSES:
+            try:
+                resp = await stealth_fetch(fetch_url)
+            except Exception as e:
+                last_err = str(e)
+                print(f"[POST] www JSON fetch failed ({e}) — falling back to old.reddit.com HTML")
 
         if resp is None or resp.status_code in BLOCKED_STATUSES:
             try:
@@ -2184,7 +2196,7 @@ async def check_post(url: str):
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                     "Referer": "https://old.reddit.com/",
-                    "Cookie": format_reddit_cookie(),
+                    "Cookie": pool_cookie_or_legacy(),
                 }
                 h_resp = None
                 for h_attempt in range(2):
@@ -2508,6 +2520,79 @@ async def fetch_about_json(username: str, cookie: str) -> Dict[str, Any]:
         "created_utc": float(data.get("created_utc") or 0),
         "verified": bool(data.get("verified")),
     }
+
+
+class PoolFetchResult:
+    """The slice of a cffi response the comment/post checks actually use."""
+
+    def __init__(self, status_code: int, text: str, headers: Dict[str, str], url: str) -> None:
+        self.status_code = status_code
+        self.text = text
+        self.headers = headers or {}
+        self.url = url
+
+    def json(self) -> Any:
+        return json.loads(self.text)
+
+
+_POOL_FETCH_ENABLED = str(os.environ.get("COOKIE_POOL_FETCH", "true")).lower() != "false"
+_POOL_FETCH_TRIES = int(os.environ.get("POOL_FETCH_TRIES", "3"))
+
+
+async def pool_fetch(
+    url: str,
+    accept: str = "application/json",
+    timeout: float = 20.0,
+) -> Optional[PoolFetchResult]:
+    """One read of a Reddit URL through a rotating pool session.
+
+    `check/user` has always gone through the pool. `check/comment` and
+    `check/post` did not — they called `stealth_fetch`, which carries the single
+    legacy session cookie and (on this deployment) no proxies. When that one
+    cookie began answering 429, verification started reporting "Reddit API
+    unreachable" while user lookups stayed perfectly healthy, which is exactly
+    the shape of the bug that reached the bot: submissions failing to validate
+    on accounts the API could still see.
+
+    Same pool, same pacing, one more caller. Returns None when the pool is empty
+    or every session it tried was rate-limited, so callers can fall back.
+    """
+    if not _POOL_FETCH_ENABLED or not COOKIE_POOL.entries:
+        return None
+    for _ in range(max(1, _POOL_FETCH_TRIES)):
+        entry = COOKIE_POOL.pick()
+        if entry is None:
+            return None
+        headers = {
+            "Accept": accept,
+            "Accept-Language": "en-US,en;q=0.9",
+            "User-Agent": _PROFILE_UA,
+            "Referer": "https://www.reddit.com/",
+            "Cookie": entry["cookie"],
+        }
+        try:
+            await COOKIE_POOL.pace()
+            async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
+                resp = await session.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+        except Exception as e:
+            # A timeout says something about the network, not about this cookie.
+            print(f"[POOL] fetch failed for {url}: {type(e).__name__}: {e}")
+            continue
+        if resp.status_code in (429, 403):
+            COOKIE_POOL.penalise(entry, str(resp.status_code))
+            continue
+        if resp.status_code >= 500:
+            COOKIE_POOL.penalise(entry, f"5xx:{resp.status_code}")
+            continue
+        COOKIE_POOL.reward(entry)
+        return PoolFetchResult(resp.status_code, resp.text, dict(resp.headers or {}), url)
+    return None
+
+
+def pool_cookie_or_legacy() -> str:
+    """A pool session when there is one, the configured cookie otherwise."""
+    entry = COOKIE_POOL.pick()
+    return entry["cookie"] if entry else format_reddit_cookie()
 
 
 async def classify_missing_account(username: str) -> Optional[Dict[str, Any]]:
