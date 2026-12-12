@@ -58,6 +58,19 @@
   .tag.warn{color:var(--warn);border-color:#6b5320}
   .muted{color:var(--dim)}
   .err{color:var(--bad)}
+  /* account search */
+  .search{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .search input[type=text]{min-width:320px}
+  .search .hint2{color:var(--dim);font-size:11.5px}
+  .verdict{display:inline-block;padding:1px 8px;border-radius:999px;font-size:10.5px;border:1px solid var(--line)}
+  .verdict.match{color:var(--ok);border-color:#1f6f34;background:#0d2818}
+  .verdict.stale_karma{color:var(--warn);border-color:#6b5320;background:#241d08}
+  .verdict.stale_status{color:var(--bad);border-color:#6e2a2a;background:#2a1111}
+  .verdict.karma_missing,.verdict.unverifiable{color:var(--dim)}
+  .split{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}
+  .livehead{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;margin-bottom:8px}
+  .livehead b{font-size:17px}
+  td.left{text-align:left}
   .hint{color:var(--dim);font-size:11.5px;margin-top:8px}
   .scroll{max-height:280px;overflow:auto}
   footer{color:var(--dim);font-size:11px;padding:0 20px 24px;max-width:1500px;margin:0 auto}
@@ -79,6 +92,18 @@
 </header>
 
 <main>
+  <section style="margin-bottom:16px">
+    <h2>Account search — sheet vs Reddit</h2>
+    <div class="body">
+      <div class="search">
+        <input id="q" type="text" placeholder="Reddit username — name, u/name, or profile URL" autocomplete="off">
+        <button id="qgo">Search</button>
+        <span id="qhint" class="hint2">reads the workbook through outpost, then asks Reddit live</span>
+      </div>
+      <div id="qresult" style="margin-top:12px"></div>
+    </div>
+  </section>
+
   <div class="cards" id="cards"></div>
 
   <div class="cols">
@@ -254,6 +279,127 @@ function renderToday(m, t){
     ${row('success rate', sr)}
   `;
 }
+
+// ── account search ─────────────────────────────────────────────────────────
+// One username → the stored workbook row(s) and a live Reddit read, with the
+// difference stated. The refresh button writes that single row with the same
+// guards the daily sweep uses.
+const VERDICT_LABEL = {
+  match: 'agrees',
+  stale_karma: 'karma differs',
+  stale_status: 'status differs',
+  karma_missing: 'no karma stored',
+  unverifiable: 'live read failed'
+};
+function esc(v){
+  return String(v === null || v === undefined ? '' : v)
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function statusTag(s){
+  const v = String(s || '').toLowerCase();
+  const cls = v === 'active' ? 'ok' : (v === 'banned' || v === 'deleted') ? 'bad' : 'warn';
+  return `<span class="tag ${cls}">${esc(s || 'unknown')}</span>`;
+}
+
+async function searchAccount(){
+  const k = key();
+  const q = $('q').value.trim();
+  if (!k) { $('qhint').innerHTML = '<span class="err">enter the x-api-key first</span>'; return; }
+  if (!q) return;
+  $('qhint').textContent = 'searching…';
+  $('qresult').innerHTML = '<div class="muted">reading the workbook and asking Reddit live…</div>';
+  try {
+    const res = await fetch(`/api/external/search?username=${encodeURIComponent(q)}&fresh=1`, { headers: { 'x-api-key': k } });
+    if (res.status === 401) { $('qhint').innerHTML = '<span class="err">key rejected</span>'; $('qresult').innerHTML = ''; return; }
+    const d = await res.json();
+    $('qhint').textContent = 'live read taken ' + new Date().toLocaleTimeString();
+    renderSearch(d);
+  } catch (e) {
+    $('qhint').innerHTML = '<span class="err">search failed</span>';
+    $('qresult').innerHTML = `<div class="err">${esc(e.message || e)}</div>`;
+  }
+}
+
+function renderSearch(d){
+  const live = d.live || {}, sheet = d.sheet || {}, matches = sheet.matches || [];
+  const comps = d.comparisons || [];
+  const sum = d.summary || {};
+  const problems = (sum.stale_karma||0) + (sum.stale_status||0) + (sum.karma_missing||0);
+  const headline = !matches.length
+    ? '<span class="verdict stale_status">not in the sheet</span>'
+    : problems
+      ? `<span class="verdict stale_karma">${problems} row${problems===1?'':'s'} differ${problems===1?'s':''}</span>`
+      : '<span class="verdict match">sheet and Reddit agree</span>';
+
+  const liveRows = [
+    row('status', statusTag(live.status)),
+    row('total karma', `<b>${n(live.total_karma)}</b>`),
+    row('post / comment', `${n(live.link_karma)} / ${n(live.comment_karma)}`),
+    row('account age', live.account_age_days ? n(live.account_age_days) + ' d' : '—'),
+    row('source', `<span class="muted">${esc(live.karma_source || '—')}</span>`)
+  ].join('') + (live.message ? `<div class="hint">${esc(live.message)}</div>` : '');
+
+  const table = matches.length
+    ? `<div class="scroll"><table><thead><tr>
+         <th>tab</th><th>row</th><th>username in sheet</th><th>karma</th><th>status</th><th>updated</th><th>verdict</th><th></th>
+       </tr></thead><tbody>` +
+      matches.map((m, i) => {
+        const c = comps[i] || { verdict: 'unverifiable', detail: '' };
+        const canFix = c.verdict === 'stale_karma' || c.verdict === 'stale_status' || c.verdict === 'karma_missing';
+        return `<tr>
+          <td>${esc(m.tab)}</td>
+          <td>${esc(m.row)}</td>
+          <td class="left">${esc(m.rawUsername)}${String(m.rawUsername||'').trim() !== String(m.username||'') ? ` <span class="muted">→ ${esc(m.username)}</span>` : ''}</td>
+          <td>${m.totalKarma === null || m.totalKarma === undefined || m.totalKarma === '' ? '—' : esc(m.totalKarma)}</td>
+          <td>${esc(m.status || '—')}</td>
+          <td class="left muted">${esc(m.updated || '—')}</td>
+          <td class="left"><span class="verdict ${esc(c.verdict)}">${esc(VERDICT_LABEL[c.verdict] || c.verdict)}</span>
+              <div class="muted" style="font-size:11px">${esc(c.detail || '')}</div></td>
+          <td>${canFix ? `<button class="fix" data-tab="${esc(m.tab)}" data-row="${esc(m.row)}">Fix row</button>` : ''}</td>
+        </tr>`;
+      }).join('') + '</tbody></table></div>'
+    : `<div class="muted">No row in the workbook carries <b>${esc(d.username)}</b>.${sheet.error ? ` <span class="err">(${esc(sheet.error)})</span>` : ''}</div>`;
+
+  $('qresult').innerHTML = `
+    <div class="livehead">searched <b>${esc(d.username)}</b> ${headline}
+      <span class="muted">sheet read ${sheet.cache_age_secs ?? 0}s ago${sheet.ok === false ? ' · ' + esc(sheet.error || 'unavailable') : ''}</span>
+    </div>
+    <div class="split">
+      <div><div class="livehead"><b>Reddit (live)</b>${statusTag(live.status)}</div>${liveRows}</div>
+      <div>${table}</div>
+    </div>`;
+}
+
+$('qresult').addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('button.fix');
+  if (!btn) return;
+  const tab = btn.dataset.tab, rowNum = btn.dataset.row;
+  btn.disabled = true; btn.textContent = 'checking…';
+  try {
+    const res = await fetch('/api/external/search/refresh', {
+      method: 'POST',
+      headers: { 'x-api-key': key(), 'content-type': 'application/json' },
+      body: JSON.stringify({ tab, row: Number(rowNum) })
+    });
+    const d = await res.json();
+    if (!d.success) {
+      $('qresult').insertAdjacentHTML('afterbegin', `<div class="err">Refresh failed: ${esc(d.message || d.error || 'unknown error')}</div>`);
+    } else {
+      const changed = (d.changed || []).map(c => `${esc(c.column)}: ${esc(c.from ?? '—')} → ${esc(c.to)}`).join(' · ');
+      const skipped = (d.skipped || []).map(s => `${esc(s.column)}: ${esc(s.reason)}`).join(' · ');
+      $('qresult').insertAdjacentHTML('afterbegin',
+        `<div style="margin-bottom:10px">${changed ? `<span class="tag ok">row ${esc(d.tab)}!${esc(d.row)} updated</span> ${changed}` : '<span class="tag warn">nothing written</span>'}
+         ${skipped ? `<div class="muted" style="font-size:11px">${skipped}</div>` : ''}</div>`);
+    }
+    searchAccount();
+  } catch (e) {
+    btn.disabled = false; btn.textContent = 'Fix row';
+    $('qresult').insertAdjacentHTML('afterbegin', `<div class="err">Refresh failed: ${esc(e.message || e)}</div>`);
+  }
+});
+
+$('qgo').onclick = searchAccount;
+$('q').addEventListener('keydown', (e) => { if (e.key === 'Enter') searchAccount(); });
 
 $('refresh').onclick = fetchStats;
 $('auto').onclick = () => {

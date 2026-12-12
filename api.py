@@ -430,6 +430,224 @@ async def stats_endpoint(request: Request):
     )
 
 
+# ---------------------------------------------------------------------------
+# Account search — the sheet's answer next to Reddit's answer.
+#
+# Operators get told "the sheet is wrong" and have no way to check a single
+# account between daily sweeps. This pairs the stored row (read from outpost,
+# which owns the Google credentials) with a live profile read, and states the
+# difference instead of leaving two numbers side by side and calling it done.
+# ---------------------------------------------------------------------------
+SEARCH_SHEET_URL = os.environ.get(
+    "KARMA_SHEET_LOOKUP_URL",
+    SHEET_STATE_URL[:-len("/state")] + "/lookup" if SHEET_STATE_URL.endswith("/state") else "",
+).strip()
+_SHEET_MATCH_CACHE: Dict[str, Any] = {}
+
+
+async def fetch_sheet_matches(username: str) -> Dict[str, Any]:
+    if not SEARCH_SHEET_URL:
+        return {"ok": False, "error": "KARMA_SHEET_LOOKUP_URL not configured", "matches": []}
+    cache_key = username.strip().lower()
+    cached = get_from_cache(_SHEET_MATCH_CACHE, cache_key)
+    if cached is not None:
+        return {**cached, "cache_age_secs": int(time.time() - float(cached.get("_at") or time.time()))}
+    headers = {"Accept": "application/json"}
+    if SHEET_STATE_KEY:
+        headers["x-api-key"] = SHEET_STATE_KEY
+    try:
+        async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
+            resp = await session.get(
+                SEARCH_SHEET_URL,
+                params={"username": username},
+                headers=headers,
+                timeout=45,
+            )
+        body = json.loads(resp.text or "{}")
+        if resp.status_code != 200:
+            raise RuntimeError(body.get("error") or f"HTTP {resp.status_code}")
+        body["_at"] = time.time()
+        set_in_cache(_SHEET_MATCH_CACHE, cache_key, body, ttl=30)
+        return {**body, "cache_age_secs": 0}
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}", "matches": []}
+
+
+def _norm_username(raw: str) -> str:
+    name = (raw or "").strip()
+    m = re.search(r"reddit\.com/user/([^/?#\s]+)", name)
+    if m:
+        name = m.group(1)
+    else:
+        name = re.sub(r"^/?u/", "", name, flags=re.IGNORECASE)
+    return name.strip().rstrip("/")
+
+
+def _sheet_row_verdict(sheet_status: Any, sheet_karma: Any, live: Dict[str, Any]) -> Dict[str, Any]:
+    """Compare one stored row with the live read.
+
+    Returns a verdict rather than a diff: `match`, `stale_karma`, `stale_status`,
+    `karma_missing`, or `unverifiable` (live read failed — nothing to compare
+    against, so the sheet is neither confirmed nor accused).
+    """
+    live_status = str(live.get("status") or "").lower()
+    live_karma = live.get("total_karma")
+    stored = str(sheet_status or "").strip()
+    stored_l = stored.lower()
+    try:
+        stored_karma = int(float(str(sheet_karma).replace(",", ""))) if sheet_karma not in (None, "") else None
+    except Exception:
+        stored_karma = None
+
+    if live_status not in ("active", "banned", "deleted"):
+        return {"verdict": "unverifiable", "detail": live.get("message") or "live read failed"}
+    if live_status in ("banned", "deleted") and stored_l != live_status:
+        return {
+            "verdict": "stale_status",
+            "detail": f"sheet says '{stored or 'blank'}', Reddit says {live_status}",
+            "expected_status": live_status.capitalize(),
+        }
+    if live_status == "active" and stored_l in ("banned", "deleted"):
+        return {
+            "verdict": "stale_status",
+            "detail": f"sheet says '{stored}', Reddit says active",
+            "expected_status": "",
+        }
+    if live_status == "active":
+        if stored_karma is None:
+            return {"verdict": "karma_missing", "detail": "no karma stored in the sheet"}
+        delta = int(live_karma or 0) - stored_karma
+        if abs(delta) > max(2, int(0.05 * max(abs(int(live_karma or 0)), 1))):
+            return {"verdict": "stale_karma", "detail": f"sheet {stored_karma} → live {live_karma} ({delta:+d})", "delta": delta}
+    return {"verdict": "match", "detail": "sheet and Reddit agree"}
+
+
+@app.get("/api/external/search")
+async def search_endpoint(request: Request):
+    """One username in, the sheet row and the live profile out, side by side."""
+    if not _key_ok(request):
+        METRICS["unauthorized_calls"] += 1
+        return _unauthorized()
+    raw = (request.query_params.get("username") or "").strip()
+    fresh = str(request.query_params.get("fresh") or "").lower() in ("1", "true", "yes")
+    username = _norm_username(raw)
+    if len(username) < 2:
+        return Response(
+            content=json.dumps({"success": False, "message": "username is required"}),
+            status_code=400,
+            media_type="application/json",
+        )
+
+    if fresh:
+        AUTHOR_CACHE.pop(username.lower(), None)
+        _SHEET_MATCH_CACHE.pop(username.lower(), None)
+
+    live_payload: Dict[str, Any] = {}
+    try:
+        res = await check_user_endpoint(username)
+        live_payload = json.loads(res.body.decode("utf-8"))
+    except Exception as exc:
+        live_payload = {"success": False, "message": f"{type(exc).__name__}: {exc}", "data": None}
+
+    live_data = live_payload.get("data") or {}
+    live = {
+        "status": str(live_data.get("status") or "").lower() or None,
+        "total_karma": live_data.get("total_karma"),
+        "link_karma": live_data.get("link_karma"),
+        "comment_karma": live_data.get("comment_karma"),
+        "account_age_days": live_data.get("account_age_days"),
+        "karma_source": live_data.get("karma_source"),
+        "verified": live_data.get("verified"),
+        "message": live_payload.get("message"),
+    }
+
+    sheet = await fetch_sheet_matches(username)
+    matches = sheet.get("matches") or []
+    comparisons = []
+    for m in matches:
+        comparisons.append({
+            "tab": m.get("tab"),
+            "row": m.get("row"),
+            "raw_username": m.get("rawUsername"),
+            "username": m.get("username"),
+            **_sheet_row_verdict(m.get("status"), m.get("totalKarma"), live),
+        })
+
+    summary = {"match": 0, "stale_karma": 0, "stale_status": 0, "karma_missing": 0, "unverifiable": 0}
+    for c in comparisons:
+        summary[c["verdict"]] = summary.get(c["verdict"], 0) + 1
+
+    return Response(
+        content=json.dumps({
+            "success": True,
+            "username": username,
+            "live": live,
+            "sheet": {
+                "ok": bool(sheet.get("ok")),
+                "error": sheet.get("error"),
+                "matches": matches,
+                "cache_age_secs": sheet.get("cache_age_secs"),
+            },
+            "comparisons": comparisons,
+            "summary": summary,
+            "checked_at": int(time.time()),
+        }),
+        status_code=200,
+        media_type="application/json",
+    )
+
+
+@app.post("/api/external/search/refresh")
+async def search_refresh_endpoint(request: Request):
+    """Re-resolve one sheet row live and write it with the sync's own guards."""
+    if not _key_ok(request):
+        METRICS["unauthorized_calls"] += 1
+        return _unauthorized()
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    tab = str((body or {}).get("tab") or "").strip()
+    row = (body or {}).get("row")
+    if not tab or row in (None, ""):
+        return Response(
+            content=json.dumps({"success": False, "message": "tab and row are required"}),
+            status_code=400,
+            media_type="application/json",
+        )
+    if not SEARCH_SHEET_URL:
+        return Response(
+            content=json.dumps({"success": False, "message": "KARMA_SHEET_LOOKUP_URL not configured"}),
+            status_code=500,
+            media_type="application/json",
+        )
+    refresh_url = SEARCH_SHEET_URL[:-len("/lookup")] + "/refresh-row"
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    if SHEET_STATE_KEY:
+        headers["x-api-key"] = SHEET_STATE_KEY
+    try:
+        async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
+            resp = await session.post(
+                refresh_url,
+                data=json.dumps({"tab": tab, "row": int(row)}),
+                headers=headers,
+                timeout=90,
+            )
+        payload = json.loads(resp.text or "{}")
+        _SHEET_MATCH_CACHE.clear()
+        return Response(
+            content=json.dumps({"success": resp.status_code == 200 and bool(payload.get("ok", True)), **payload}),
+            status_code=200,
+            media_type="application/json",
+        )
+    except Exception as exc:
+        return Response(
+            content=json.dumps({"success": False, "message": f"{type(exc).__name__}: {exc}"}),
+            status_code=502,
+            media_type="application/json",
+        )
+
+
 @app.get("/dashboard")
 async def dashboard_page():
     """The operator dashboard: one HTML file, no build step, same origin as the API."""
