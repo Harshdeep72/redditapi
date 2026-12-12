@@ -4141,6 +4141,11 @@ async def sub_comments_endpoint(payload: SubCommentsRequest, request: Request):
             "commenters": len(merged),
             "ms": int((time.time() - started) * 1000),
             "authors": merged,
+            "detail": [
+                {"id": r.get("id"), "seen": r.get("seen"), "more": r.get("more"),
+                 "authors": r.get("count"), "error": r.get("error")}
+                for r in results
+            ],
             "errors": [r for r in results if r.get("error")],
         }),
         status_code=200, media_type="application/json",
