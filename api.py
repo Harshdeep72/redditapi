@@ -3803,6 +3803,10 @@ class CookieAuditItem(BaseModel):
 
 class CookieAuditRequest(BaseModel):
     items: List[CookieAuditItem] = []
+    # "full" runs every check. "quick" stops after identity + suspension, which
+    # costs ONE request per cookie and no pool session — the right tool for
+    # triaging a 5 000-cookie dump before spending pool reads on the survivors.
+    mode: str = "full"
 
 
 _BANNED_HTML_MARKERS = (
@@ -3833,7 +3837,7 @@ def _html_verdict(html: str) -> Optional[str]:
     return None
 
 
-async def _audit_one(item: CookieAuditItem) -> Dict[str, Any]:
+async def _audit_one(item: CookieAuditItem, mode: str = "full") -> Dict[str, Any]:
     """One cookie, four questions: is the session alive, is the account able to
     be seen, is it banned/suspended, and can anyone but the owner see its posts.
 
@@ -3913,6 +3917,12 @@ async def _audit_one(item: CookieAuditItem) -> Dict[str, Any]:
     out["account_age_days"] = int((time.time() - created) / 86400) if created else None
     if d.get("is_suspended"):
         out.update(verdict="suspended", detail="about.json is_suspended")
+        return out
+
+    if mode == "quick":
+        # Identity, karma and suspension are settled; the public checks cost
+        # pool reads and are left to the caller's second pass.
+        out.update(verdict="alive", detail="identity ok — public checks not run")
         return out
 
     # ── 2. Public view: can a stranger load the profile at all? ───────────
@@ -4002,10 +4012,14 @@ async def cookie_audit_endpoint(payload: CookieAuditRequest, request: Request):
 
     sem = asyncio.Semaphore(int(os.environ.get("COOKIE_AUDIT_CONCURRENCY", "6")))
 
+    mode = (payload.mode or "full").strip().lower()
+    if mode not in ("full", "quick"):
+        mode = "full"
+
     async def _guarded(it: CookieAuditItem) -> Dict[str, Any]:
         async with sem:
             try:
-                return await _audit_one(it)
+                return await _audit_one(it, mode)
             except Exception as e:
                 return {
                     "id": it.id, "verdict": "unreachable", "username": None,
@@ -4021,6 +4035,7 @@ async def cookie_audit_endpoint(payload: CookieAuditRequest, request: Request):
         content=json.dumps({
             "success": True,
             "count": len(results),
+            "mode": mode,
             "verdicts": counts,
             "ms": int((time.time() - started) * 1000),
             "results": results,
