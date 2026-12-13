@@ -3876,13 +3876,30 @@ async def _audit_one(item: CookieAuditItem, mode: str = "full") -> Dict[str, Any
     }
 
     # ── 1. Identity, suspension, karma, age — one request ──────────────────
-    me_url = "https://www.reddit.com/user/me/about.json?raw_json=1"
-    try:
-        await COOKIE_POOL.pace()
-        async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
-            me = await session.get(me_url, headers=base_headers, timeout=20, allow_redirects=True)
-    except Exception as e:
-        out["detail"] = f"identity request failed: {type(e).__name__}: {e}"
+    #
+    # `/user/me/about.json` used to be the identity read. As of 2026-12-13 it
+    # answers 403 with a 190 KB HTML block page for EVERY cookie, including
+    # pool sessions that load /user/<name>/about.json fine a second later — so
+    # the endpoint was refusing us, not the sessions, and every audit reported
+    # "blocked" for perfectly live accounts. `/api/me.json` (no v1) carries the
+    # same t2 object with name/karma/created_utc/is_suspended and still answers
+    # 200. Keep the old path as a fallback in case Reddit flips them back.
+    me = None
+    for me_url in ("https://www.reddit.com/api/me.json",
+                   "https://www.reddit.com/user/me/about.json?raw_json=1"):
+        try:
+            await COOKIE_POOL.pace()
+            async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
+                me = await session.get(me_url, headers=base_headers, timeout=20, allow_redirects=True)
+        except Exception as e:
+            out["detail"] = f"identity request failed: {type(e).__name__}: {e}"
+            return out
+        if me.status_code == 200:
+            break
+        if me.status_code == 403 and "api/me.json" not in me_url:
+            break          # a real refusal from the authoritative path
+    if me is None:
+        out.update(verdict="blocked", detail="identity read produced no response")
         return out
 
     if me.status_code == 429:
@@ -3898,7 +3915,12 @@ async def _audit_one(item: CookieAuditItem, mode: str = "full") -> Dict[str, Any
         out.update(verdict="unreachable", detail=f"HTTP {me.status_code} on the identity read")
         return out
     try:
-        d = (me.json() or {}).get("data") or {}
+        body = me.json() or {}
+        d = body.get("data") or {}
+        # /api/me.json -> {"kind":"t2","data":{...}}
+        # /user/me/about.json -> {"kind":"t2","data":{"data":{...}}}
+        if isinstance(d.get("data"), dict):
+            d = d["data"]
     except Exception:
         d = {}
     username = (d.get("name") or "").strip()
