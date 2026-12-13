@@ -3947,6 +3947,25 @@ async def _audit_one(item: CookieAuditItem, mode: str = "full") -> Dict[str, Any
         out.update(verdict="alive", detail="identity ok — public checks not run")
         return out
 
+    # ── 1b. Public existence — the deterministic test ─────────────────────
+    #
+    # `www.reddit.com/user/<name>/about.json` is the one read that answers
+    # "can a stranger see this account": 200 with a t2 object for a normal
+    # account, a 404 JSON body for a shadowbanned one. Checked against spez and
+    # u/reddit (200) and against three accounts whose old.reddit HTML flipped
+    # 404/200 between reads but whose JSON 404'd every time. The HTML path
+    # stays only as a fallback for a non-404, non-200 answer.
+    pub_json = await pool_fetch(
+        f"https://www.reddit.com/user/{username}/about.json?raw_json=1", timeout=20
+    )
+    if pub_json is not None and pub_json.status_code == 404:
+        # Identity says the account exists and is not suspended; the public
+        # read says it does not exist. That is the shadowban signature.
+        out.update(verdict="shadowbanned", detail="public about.json 404 for a live account")
+        return out
+    if pub_json is not None and pub_json.status_code == 200:
+        out["public_visible"] = True
+
     # ── 2. Public view: can a stranger load the profile at all? ───────────
     #
     # A single "deleted" read is not evidence. old.reddit serves the same
@@ -3981,6 +4000,8 @@ async def _audit_one(item: CookieAuditItem, mode: str = "full") -> Dict[str, Any
             negative_votes.append("403")
             continue
         # 429 / 5xx: no opinion, try another session.
+    if not profile_visible and out["public_visible"]:
+        profile_visible = True
     if not profile_visible and negative_votes.count("deleted") >= 2:
         out.update(verdict="deleted", detail="public profile says so (2 reads agreed)")
         return out
