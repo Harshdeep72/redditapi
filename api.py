@@ -376,6 +376,79 @@ async def fetch_sheet_state(force: bool = False) -> Dict[str, Any]:
         return {"error": _SHEET_STATE_CACHE["error"]}
 
 
+# The dashboard's "Sync sheet now" button. Outpost has exposed
+# POST /admin/karma-sheet/sync since the updater was written, but nothing in any
+# UI called it — so a fresh sweep meant waiting out the schedule (24 h, see
+# KARMA_SYNC_INTERVAL_MINUTES on Render).
+SHEET_SYNC_URL = os.environ.get(
+    "KARMA_SHEET_SYNC_URL",
+    SHEET_STATE_URL.replace("/state", "/sync") if SHEET_STATE_URL else "",
+).strip()
+
+
+def _outpost_sheet_headers() -> Dict[str, str]:
+    headers = {"Accept": "application/json"}
+    if SHEET_STATE_KEY:
+        headers["x-api-key"] = SHEET_STATE_KEY
+    return headers
+
+
+@app.get("/api/external/sheet/state")
+async def sheet_state_endpoint(request: Request):
+    """Live sync progress, uncached.
+
+    The stats endpoint caches outpost for 60 s, which is right for a panel that
+    polls twice a minute and wrong for a progress bar under a button an operator
+    just pressed.
+    """
+    if not _key_ok(request):
+        METRICS["unauthorized_calls"] += 1
+        return _unauthorized()
+    data = await fetch_sheet_state(force=True)
+    return Response(
+        content=json.dumps({"success": True, **data}),
+        status_code=200,
+        media_type="application/json",
+    )
+
+
+@app.post("/api/external/sheet/sync")
+async def sheet_sync_endpoint(request: Request):
+    """Start a karma-sheet sweep now and pass outpost's answer through.
+
+    202 = started, 409 = one is already running, anything else = outpost said no
+    (usually the Google account is disconnected). The browser never holds
+    outpost's key; that is why this proxy exists.
+    """
+    if not _key_ok(request):
+        METRICS["unauthorized_calls"] += 1
+        return _unauthorized()
+    if not SHEET_SYNC_URL:
+        return Response(
+            content=json.dumps({"success": False, "error": "KARMA_SHEET_SYNC_URL not configured"}),
+            status_code=500, media_type="application/json",
+        )
+    headers = _outpost_sheet_headers()
+    headers["content-type"] = "application/json"
+    try:
+        async with cffi_requests.AsyncSession(impersonate="chrome131") as session:
+            resp = await session.post(SHEET_SYNC_URL, headers=headers, json={}, timeout=45)
+    except Exception as e:
+        return Response(
+            content=json.dumps({"success": False, "error": f"{type(e).__name__}: {e}"}),
+            status_code=502, media_type="application/json",
+        )
+    try:
+        body = resp.json() if resp.text else {}
+    except Exception:
+        body = {"raw": (resp.text or "")[:400]}
+    return Response(
+        content=json.dumps({"success": resp.status_code in (200, 202), "upstream_status": resp.status_code, **body}),
+        status_code=200,
+        media_type="application/json",
+    )
+
+
 @app.get("/api/external/stats")
 async def stats_endpoint(request: Request):
     """Everything the dashboard renders, in one key-gated response."""

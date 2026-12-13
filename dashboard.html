@@ -120,7 +120,13 @@
   </div>
 
   <section style="margin-bottom:16px">
-    <h2>Sheet sync — last run (from outpost)</h2>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px">
+      <h2 style="margin:0">Sheet sync — last run (from outpost)</h2>
+      <div style="display:flex;align-items:center;gap:10px">
+        <span id="syncstate" class="muted"></span>
+        <button id="syncnow">Sync sheet now</button>
+      </div>
+    </div>
     <div class="body" id="sheetsync"></div>
   </section>
 
@@ -266,9 +272,82 @@ function renderSheet(s){
     <div class="scroll"><table><thead><tr><th>tab</th><th>accounts</th><th>updated</th><th>banned</th><th>deleted</th><th>unreachable</th><th>formulas</th></tr></thead><tbody>
     ${tabs.map(t => `<tr><td>${t.tab}</td><td>${n(t.accounts)}</td><td>${n(t.updated)}</td><td>${n(t.banned)}</td><td>${n(t.deleted)}</td><td>${n(t.unreachable)}</td><td>${n(t.formulasKept)}</td></tr>`).join('')}
     </tbody></table></div>
-    <div class="hint">source: outpost <code>/api/admin/karma-sheet/state</code> · cached 60s server-side</div>
+    <div class="hint">source: outpost <code>/api/admin/karma-sheet/state</code> · cached 60s server-side · auto-runs once a day (KARMA_SYNC_INTERVAL_MINUTES=1440)</div>
   `;
 }
+
+// ── Sheet sync button ──────────────────────────────────────────────────────
+// Render runs the sweep every 24 h. This button exists so a fresh sweep does
+// not have to wait that out: POST starts one, then this polls progress until
+// outpost reports it is done and re-renders the panel.
+let syncTimer = null;
+
+function syncIdle(label, cls){
+  const btn = $('syncnow');
+  btn.disabled = false;
+  btn.textContent = 'Sync sheet now';
+  $('syncstate').innerHTML = label ? `<span class="${cls || 'muted'}">${label}</span>` : '';
+}
+
+async function pollSync(){
+  clearInterval(syncTimer);
+  syncTimer = setInterval(async () => {
+    try {
+      const res = await fetch('/api/external/sheet/state', { headers: { 'x-api-key': key() } });
+      if (res.status === 401) { clearInterval(syncTimer); syncTimer = null; syncIdle('key rejected', 'err'); return; }
+      const s = await res.json();
+      if (!s.running) {
+        clearInterval(syncTimer); syncTimer = null;
+        const r = s.lastRun || {};
+        if (s.error && !r.finishedAt) { syncIdle(s.error, 'err'); return; }
+        syncIdle(
+          r.ok === false
+            ? `sync failed: ${r.error || 'see outpost logs'}`
+            : `done — ${n(r.totalUpdated)} cells updated in ${((r.durationMs || 0) / 1000).toFixed(0)}s`,
+          r.ok === false ? 'err' : 'ok',
+        );
+        fetchStats();
+        return;
+      }
+      const btn = $('syncnow');
+      btn.disabled = true;
+      btn.textContent = 'sync running…';
+      $('syncstate').textContent = `${s.phase ? s.phase + ' · ' : ''}`
+        + `${n(s.accountsDone)}/${n(s.accountsTotal)} accounts · ${n(s.tabsDone)}/${n(s.tabsTotal)} tabs`;
+    } catch (e) { /* a flaky network is not a failed sync — keep polling */ }
+  }, 4000);
+}
+
+async function startSync(){
+  const k = key();
+  if (!k) { syncIdle('enter the x-api-key first', 'err'); return; }
+  const btn = $('syncnow');
+  btn.disabled = true;
+  btn.textContent = 'starting…';
+  $('syncstate').textContent = '';
+  try {
+    const res = await fetch('/api/external/sheet/sync', { method: 'POST', headers: { 'x-api-key': k } });
+    const d = await res.json().catch(() => ({}));
+    if (res.status === 401) { syncIdle('key rejected', 'err'); return; }
+    if (d.upstream_status === 409) { syncIdle('a sync is already running', 'warn'); pollSync(); return; }
+    if (!d.success) { syncIdle(d.error || d.message || ('HTTP ' + res.status), 'err'); return; }
+    syncIdle('started — polling progress', 'muted');
+    pollSync();
+  } catch (e) {
+    syncIdle('could not reach the API: ' + e.message, 'err');
+  }
+}
+
+$('syncnow').onclick = startSync;
+// A sweep started elsewhere (cron, another tab) still shows up here.
+window.addEventListener('load', async () => {
+  if (!key()) return;
+  try {
+    const res = await fetch('/api/external/sheet/state', { headers: { 'x-api-key': key() } });
+    const s = await res.json();
+    if (s.running) { $('syncnow').disabled = true; $('syncnow').textContent = 'sync running…'; pollSync(); }
+  } catch (e) {}
+});
 
 function renderToday(m, t){
   const sr = t.accounts ? (t.ok/t.accounts*100).toFixed(2) + '%' : '—';
