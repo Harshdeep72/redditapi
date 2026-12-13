@@ -312,8 +312,21 @@ async function pollSync(){
       const btn = $('syncnow');
       btn.disabled = true;
       btn.textContent = 'sync running…';
-      $('syncstate').textContent = `${s.phase ? s.phase + ' · ' : ''}`
-        + `${n(s.accountsDone)}/${n(s.accountsTotal)} accounts · ${n(s.tabsDone)}/${n(s.tabsTotal)} tabs`;
+      // `accountsDone` only lands after resolution finishes, so a bare
+      // "0/1387" would read as stuck for the whole resolving phase. Show what
+      // that phase is actually doing, plus elapsed time so it visibly moves.
+      const elapsed = s.startedAt
+        ? Math.max(0, Math.round((Date.now() - new Date(s.startedAt).getTime()) / 1000))
+        : 0;
+      let text;
+      if (s.phase === 'resolving') {
+        text = `resolving ${n(s.accountsTotal)} accounts · ${elapsed}s`;
+      } else if (s.phase === 'writing') {
+        text = `writing · ${n(s.accountsDone)}/${n(s.accountsTotal)} accounts · ${elapsed}s`;
+      } else {
+        text = `${s.phase || 'working'} · ${n(s.tabsDone)}/${n(s.tabsTotal)} tabs · ${elapsed}s`;
+      }
+      $('syncstate').textContent = text;
     } catch (e) { /* a flaky network is not a failed sync — keep polling */ }
   }, 4000);
 }
