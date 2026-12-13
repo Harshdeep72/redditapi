@@ -3926,27 +3926,51 @@ async def _audit_one(item: CookieAuditItem, mode: str = "full") -> Dict[str, Any
         return out
 
     # ── 2. Public view: can a stranger load the profile at all? ───────────
-    profile_html = await pool_fetch(
-        f"https://old.reddit.com/user/{username}/",
-        accept="text/html,application/xhtml+xml,*/*;q=0.8",
-        timeout=20,
-    )
-    if profile_html is None:
+    #
+    # A single "deleted" read is not evidence. old.reddit serves the same
+    # "page not found" shell when the pool session it rotated in is itself
+    # logged out, throttled, or reading from a bad edge — so a genuinely live
+    # account flipped deleted -> usable between two audits a minute apart. A
+    # negative verdict is now only accepted when two independent reads agree;
+    # any 200 without a marker wins immediately.
+    profile_visible = False
+    negative_votes: List[str] = []
+    saw_profile = False
+    for _attempt in range(3):
+        profile_html = await pool_fetch(
+            f"https://old.reddit.com/user/{username}/",
+            accept="text/html,application/xhtml+xml,*/*;q=0.8",
+            timeout=20,
+        )
+        if profile_html is None:
+            break
+        verdict = _html_verdict(profile_html.text)
+        if verdict in ("banned", "suspended"):
+            out.update(verdict=verdict, detail="public profile says so")
+            return out
+        if verdict == "deleted" or (profile_html.status_code == 404 and not verdict):
+            negative_votes.append("deleted")
+            continue
+        if profile_html.status_code == 200:
+            profile_visible = True
+            saw_profile = True
+            break
+        if profile_html.status_code == 403:
+            negative_votes.append("403")
+            continue
+        # 429 / 5xx: no opinion, try another session.
+    if not profile_visible and negative_votes.count("deleted") >= 2:
+        out.update(verdict="deleted", detail="public profile says so (2 reads agreed)")
+        return out
+    if not profile_visible and not saw_profile and negative_votes.count("403") >= 2:
+        out.update(verdict="blocked", detail="public profile answered 403 to a stranger (2 reads)")
+        return out
+    if profile_visible:
+        out["public_visible"] = True
+    elif not negative_votes:
         # No pool session to act as the stranger; do not claim the profile is
         # fine on the strength of the owner's own view alone.
         out.update(verdict="partial", detail="no pool session available for the public view")
-    else:
-        verdict = _html_verdict(profile_html.text)
-        if profile_html.status_code == 403 and not verdict:
-            out.update(verdict="blocked", detail="public profile answered 403 to a stranger")
-            return out
-        if profile_html.status_code == 404 and not verdict:
-            verdict = "deleted"
-        if verdict in ("banned", "suspended", "deleted"):
-            out.update(verdict=verdict, detail="public profile says so")
-            return out
-        if profile_html.status_code == 200:
-            out["public_visible"] = True
 
     # ── 3. Public listing — the shadowban test ────────────────────────────
     list_url = f"https://www.reddit.com/user/{username}/.json?limit=10&sort=new&raw_json=1"
